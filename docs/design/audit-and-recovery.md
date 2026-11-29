@@ -1,6 +1,6 @@
 # Audit and recovery
 
-The auditor holds one viewing key for the ring's life. Every operation proves a record per output, sealed to a recipient key the auditor reads. Payloads, non-exit tags and the sender bundle stay outside every proof. [Spec](../spec.md)
+The auditor holds one viewing key for the ring's life. A transfer or merge proves a record per output, sealed to a recipient key the auditor reads. A measured deposit proves a synthetic record and publishes the settled amount and the reserved ring data hash in its SPP deposit event. Payloads, non-exit tags and the sender bundle stay outside the ring proof. [Spec](../spec.md)
 
 ## Transfers
 
@@ -10,7 +10,7 @@ The auditor holds one viewing key for the ring's life. Every operation proves a 
 - On a vouched transfer the stream also contains the Ed25519 key that vouched. The proof seals the key whose signature it verified, so the auditor reads who answers for every sender and owner of that transfer.
 - Each slot has one record, sealed from the transaction viewing secret to that slot's recipient key. A non-exit slot's body carries it, and an exit's travels in the auditor message. The recipient and the auditor read the same record.
 - A record names the note's kind, amount, owner key, mint and blinding, an exit's nullifier key and the data hashes its frame's layout names. [Records](../spec/crypto/disclosure.md#records) fixes the bytes. A dummy's record is all zero, and the auditor rebuilds the dummy hash from its blinding.
-- The proof holds every published blinding to a derivation from the sealed key, the salt, the first nullifier and the slot index.
+- SPP's proof holds every published blinding to a derivation from the sealed key, the salt, the first nullifier and the slot index.
 - The auditor rebuilds each commitment from its record and the tree id, with zero for a hash the layout leaves out. It needs no other slot, no history and no mint registry.
 - A record of another slot rebuilds no published hash, so the reader refuses it.
 - The record proves `data_hash` and `ring_data_hash`. A clear frame bit proves that hash zero on every slot. A lost payload loses the application data and not the commitment.
@@ -44,7 +44,7 @@ The auditor holds one viewing key for the ring's life. Every operation proves a 
 ## Recipient delivery
 
 - The proof makes each record's encryption to its supplied recipient key correct. It does not tie that key to the intended recipient, and choosing it is the sender's responsibility.
-- Discovery tags, payloads, replies and the sender bundle stay outside the circuit. SPP's external data hash binds the bytes a frame submits. A replaced byte fails SPP's verification, and a correct proof says nothing about what those bytes contain.
+- Discovery tags, payloads, replies and the sender bundle stay outside the circuit. In an ordinary transfer SPP's external data hash binds the bytes the frame submits. A replaced byte fails SPP's verification, and a correct proof says nothing about what those bytes contain.
 - A transaction with a correct proof can therefore carry a wrong key, a payload or a tag its recipient cannot use. Nothing promises delivery.
 - A full scan repairs a bad discovery tag. It never repairs a record sealed to another key, since no held key rebuilds that note's commitment. A malformed payload loses the application data alone.
 - Auditor recovery is a separate authorized fallback. It depends on Ring RPC, and an owner with no Ring RPC cannot open a note sealed to another key.
@@ -63,7 +63,7 @@ The sender's SDK pays a nonzero key to any owner, enrolled or not, since only th
 
 - `AnonymousSync` reads the history of each ring the wallet's `ViewingHistory` names, then tests each slot and bundle tag for each held key.
 - The key holder runs one agreement per candidate per key and returns a slot secret on a match. Raw agreements stay inside the holder.
-- A deposit is found through its tag stream. A merge is found from its nullifiers, and the ring proof binds the ciphertext the wallet opens.
+- The tag stream finds ordinary deposits. The TypeScript scanner also reads measured deposits. A merge is found from its nullifiers, and the ring proof binds the ciphertext the wallet opens.
 - Full recovery reads a ring from its first row and tries every output and message without a tag. Rust uses `AnonymousSync::new(keys, assets).with_full_scan(ring).fetch_wallet(indexer, wallet)`. TypeScript uses `fullScanWallet(client, wallet, ring)`.
 - A body a full scan leaves unopened stays in `auditor_recovery.unopened`, foreign notes and dummies among them.
 - A wallet rebuilds a ring note under its own nullifier key, or under the zero key the record's bit names, and reads no registry. A note under the wallet's key opens before that key is enrolled, and it spends only once the key is enrolled.
@@ -84,11 +84,19 @@ History-only calls do not preserve a wallet recovery session. A paused Rust `fet
 
 ## Deposits and merges
 
-- A deposit is a transfer that spends no note, and its outputs open through the auditor stream.
+- An ordinary deposit is a transfer that spends no note, and its outputs open through the auditor stream.
 - A merge seals one record of the output, followed by the seed, to the owner's viewing key. An envelope seals the ephemeral key and that viewing key to the auditor. The auditor opens the envelope, then the record, and rebuilds the published hash from it.
 - SPP's proof ties every merge input to that owner, asset and sum. The ring proof therefore opens no inputs, and one ring key serves every width.
 - SPP's merge publishes no auditor message, and no external data hash covers the record. The auditor reads both ciphertexts from the ring instruction, and the statement alone binds those bytes.
 - The merge's seed also classifies its padding nullifiers. Its real nullifiers mark inputs through the note index.
+
+### Measured deposits
+
+- SPP's one-output `ring_deposit` event carries the measured amount, reserved ring data hash and certificate recovery body. The body starts with `CRADNOTE` and descriptor slot index 1, followed by the stock transfer frame with its unused SPP proof field filled with zeros. The zero-SOL change slot lives only in that certificate.
+- The TypeScript wallet scans by-ring history by tag or by full scan. It opens the amount-one slot with its original viewing keys, checks the descriptor commitment and its owner UTXO commitment, then substitutes the event amount and reserved ring data hash and rebuilds the published note commitment under its own keys. A full scan tries the record without relying on its discovery tag.
+- The reader checks the candidate against a successful finalized Solana transaction. At the given event index it requires an SPP deposit event directly under SPP `ring_deposit`, with `SettleActualOutput` format 5 as the Ring caller. It checks the ring authority, tree, slot and event bytes, including the leaf index, note hash, tag, ciphertext, mint, amount and ring data hash. The indexer's proofless flag and recovery marker identify candidates. Finalized transaction history authenticates the measured event.
+- The TypeScript auditor reader checks the same finalized origin. The configured auditor opens the sealed transaction key and recipient key for slot 1, then reads that record's owner, mint and blinding and returns the effective amount and ring data hash from the event. The funding account and measured amount are public, and the auditor can link the note to the owner through the record.
+- A fresh TypeScript wallet with the original keys can recover the note and reconcile its nullifier using compatible by-ring indexer data and finalized Solana RPC history. The wallet retains the ring data hash for note selection, nullifier derivation and proof preparation. It can spend, merge eligible notes or withdraw through the ordinary ring path with compatible proving infrastructure while the ring permits exits. This path uses neither Ring RPC nor an auditor key. An index alone supplies discovery, and historical Solana RPC access supplies the finalized event check.
 
 ## Reading through Ring RPC
 

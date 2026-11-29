@@ -1,6 +1,6 @@
 # Proof composition
 
-A ring transfer settles only when the ring proof and SPP's proof both verify over values the ring program rebuilds. This guide states which side enforces each guarantee. Read it before you change a ring circuit, a statement builder or a program binding. `TransferStatement::elements` in `program-libs/interface/src/proof/statement.rs` contains the exact encoding.
+A ring transfer settles only when the ring proof and SPP's proof both verify over values the ring program rebuilds. A [measured deposit](#measured-deposits-certify-ownership-and-settle-a-live-balance) uses separate statements for the certificate and the address reservation. This guide states which side enforces each guarantee. Read it before you change a ring circuit, a statement builder or a program binding. `TransferStatement::elements` in `program-libs/interface/src/proof/statement.rs` contains the exact encoding.
 
 ## Enforcers
 
@@ -238,16 +238,28 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 - SPP's proof ties every input to that owner, asset and sum, and refuses a note with a data hash. No list, guard, cap or co-signer rule is proven.
 - The tests are `TestMergeRefusals`, `TestMergeRecordOffItsOpening`, `TestMergeRecordIsSealedToTheEnvelopesKey`, `TestMergeTrackingRow`, `TestMergeModes`, `TestMergeZeroKeyIgnoresEveryRow`, `TestMergePayer` and `TestMergeRecordRebuildsTheOutput` in `prover/circuits`.
 
-### A deposit is a transfer that spends no note
+### An ordinary deposit is a transfer that spends no note
 
 - The frame sets `no_spend`, every SPP input is a dummy and a deposit leg funds the outputs. The program checks the funder's signature as on any public leg.
 - Each output opens to the auditor, holds its key to its owner's row and meets the payment rules, through the transfer sections above. No row is live, so no sender rule binds.
-- No ring instruction signs SPP's proofless ring deposit.
 - The test is `TestPublicDepositIntoTheRing` in `prover/circuits/transfer`.
+
+### Measured deposits certify ownership and settle a live balance
+
+- The ring program rebuilds the stock transfer statement for a no-spend public-owner certificate. It rebuilds the zero-SOL change commitment and the amount-one recipient commitment from the output tree, ring, assets and supplied owner UTXO commitments. It rebuilds `private_tx_hash` over those outputs, empty spent-note and address chains, and the certificate's published transaction blinding. Spend blindings stay private.
+- The circuit binds those synthetic outputs, the amount-one public leg, the accepted tracking root, the encrypted records and the auditor stream to the same statement hash. The program requires the immutable measured-deposit opt-in at initialization, anonymous audit-only operation, no co-signer classes and no own records registry or a pristine one. The amount-one proof cannot evaluate policy or thresholds over the measured amount.
+- The program derives one reservation address in SPP's canonical address tree from the recipient's owner UTXO commitment and this deployment's `actual_output_reservation` PDA. The same commitment derives the same address regardless of the reservation payer, mint, amount or deposit tree. SPP rejects reuse within the measured-deposit rail. Conventional issuance uses the stock blinding derivation. The certificate does not prove that derivation.
+- SPP verifies a stock confidential signer transaction for that address under the PDA's signature. Its proof binds the address nullifier, tree context, signer set and external data of the outputless reservation transaction. The reservation consumes one address and settles no note or public leg.
+- The program reads the live funding balance after the reservation, checks the SOL reserve and minimum, and invokes native `ring_deposit` under the ring authority. SPP checks the depositor's signer authority, the active ring and the exact credit, then commits the measured amount and the reserved ring data hash with the certified owner UTXO commitment. The deposit CPI carries no SPP proof. A failure rolls back the reservation and the deposit together.
+- The ring certificate and the reservation proof have separate public inputs. The reservation's external-data hash applies only to its own SPP transaction. The real balance, reserve, minimum and source account are settlement inputs. The execution authority signs the Solana message containing `expiry_unix_ts`. The program compares it with the clock. Both proofs omit this field. The native address reservation enforces one use. Discovery tags also sit outside the certificate proof.
+
+On a measured-enabled ring, the conventional transfer and delegate handlers require a clear output ring-data flag. The existing audit circuit then constrains each output ring data hash to zero. This also covers ordinary deposits and transfer change. The merge handler checks its public output ring data hash against the reserved value. SPP checks canonical field encoding and binds that value to the merge output in its proof. Input ring data remains part of each input opening on both paths.
+
+SPP includes `Poseidon(ring_data_hash, ring_id)` in the full note commitment. The spend nullifier in turn binds the full commitment. For identical owner, blinding, asset, amount, tree and keys, the two issuance domains therefore yield distinct commitments and spend nullifiers under the collision resistance of the hashes. This guarantee applies within a ring initialized with the measured profile. The native reservation independently prevents reuse of the same certified owner commitment for a second measured deposit.
 
 ## What no proof covers
 
-- The circuit constrains no payload, slot tag, sender bundle or reply, and no recipient key choice. `the_external_data_hash_binds_every_delivery_byte` in `program-libs/interface/tests/transact.rs` pins the byte binding.
+- The circuit constrains no payload, slot tag, sender bundle or reply, and no recipient key choice. `the_external_data_hash_binds_every_delivery_byte` in `program-libs/interface/tests/transact.rs` pins the byte binding for an ordinary transfer.
 - A reader rebuilds a commitment under its own keys, and that match is its only authentication. [Recipient delivery](audit-and-recovery.md#recipient-delivery) states what recovers a bad tag, a wrong key and a bad payload.
 - A reader's coverage describes finalized history, and no proof backs it. [Reading through Ring RPC](audit-and-recovery.md#reading-through-ring-rpc) states what it claims.
 - A hidden owner's privacy rests on the conditions in [privacy](privacy.md). No constraint covers them.
