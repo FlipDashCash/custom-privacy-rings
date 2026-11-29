@@ -190,3 +190,70 @@ fn a_delegate_frame_carries_no_approval_bit() {
         CustomRingError::UnexpectedApproval
     );
 }
+
+#[test]
+fn measured_certificates_restore_only_the_omitted_spp_proof() {
+    use custom_ring_interface::{
+        actual_output::{ActualOutputIxData, ACTUAL_OUTPUT_FORMAT},
+        extension_flag, tag, transact_flag,
+    };
+    use spr_interface::instruction::{instruction_data::transact::TransactProof, DepositAssetKind};
+
+    let (rail, encoded) = expansion_case("anonymous_public_owners");
+    let original = RingTransactData::parse(&encoded, rail).unwrap();
+    let proof = bytemuck::bytes_of(original.data().spp_proof);
+    let offset = 1 + encoded
+        .windows(proof.len())
+        .position(|bytes| bytes == proof)
+        .unwrap();
+    let mut stock = [&[tag::TRANSFER][..], &encoded].concat();
+    stock[offset..offset + proof.len()].fill(0);
+    let mut certificate = stock.clone();
+    certificate.drain(offset..offset + proof.len());
+    let request = ActualOutputIxData {
+        format: ACTUAL_OUTPUT_FORMAT,
+        minimum_output: 1,
+        keep_lamports: 0,
+        owner_utxo_hash: [0; 32],
+        private_tx_blinding: [0; 32],
+        zero_change_owner_utxo_hash: [0; 32],
+        asset: DepositAssetKind::Sol,
+        certificate,
+        nullifier_root_index: 15,
+        reservation_proof: TransactProof::zeroed(),
+    };
+    let measured = request.parse_certificate().unwrap();
+    assert_eq!(
+        *measured.transact(),
+        RingTransactData::parse(&stock[1..], rail).unwrap()
+    );
+    assert_eq!(
+        measured.recovery_body(),
+        [&b"CRADNOTE\x01"[..], &stock].concat()
+    );
+    assert!(ActualOutputIxData {
+        certificate: stock,
+        ..request.clone()
+    }
+    .parse_certificate()
+    .is_err());
+
+    let salt = original.data().salt;
+    let extension_at = request
+        .certificate
+        .windows(salt.len())
+        .position(|bytes| bytes == salt)
+        .unwrap()
+        + salt.len();
+    for redundant in [&[0][..], &[extension_flag::MESSAGES, 0]] {
+        let mut noncanonical = request.clone();
+        noncanonical.certificate[1] |= transact_flag::EXTENSIONS;
+        noncanonical
+            .certificate
+            .splice(extension_at..extension_at, redundant.iter().copied());
+        assert_eq!(
+            noncanonical.parse_certificate().err(),
+            Some(CustomRingError::FlagNotAllowed)
+        );
+    }
+}

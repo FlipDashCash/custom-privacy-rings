@@ -6,21 +6,23 @@ use super::*;
 /// Surfpool's account write, the queue boundary reads as a full nullifier batch no forester drains.
 fn exhaust_dummy_input_headroom(env: &TestEnv) -> Result<()> {
     let mut data = tree_data(env)?;
-    let mut tree = TreeAccount::from_bytes(&mut data, env.tree.to_bytes())
-        .map_err(|error| anyhow!("tree layout {error:?}"))?;
-    let state_capacity = tree.utxo_tree().capacity();
-    let nullifier = tree.nullifier_tree();
-    let queue_index = nullifier.capacity - state_capacity;
-    nullifier.queue_next_index = queue_index;
-    nullifier
-        .get_current_batch_mut()
-        .map_err(|error| anyhow!("current batch {error:?}"))?
-        .start_index = queue_index;
-    ensure!(
-        tree.dummy_input_headroom()
-            .map_err(|error| anyhow!("headroom {error:?}"))?
-            == 0
-    );
+    {
+        let mut tree = TreeAccount::from_bytes(&mut data, env.tree.to_bytes())
+            .map_err(|error| anyhow!("tree layout {error:?}"))?;
+        let state_capacity = tree.utxo_tree().capacity();
+        let nullifier = tree.nullifier_tree();
+        let queue_index = nullifier.capacity - state_capacity;
+        nullifier.queue_next_index = queue_index;
+        nullifier
+            .get_current_batch_mut()
+            .map_err(|error| anyhow!("current batch {error:?}"))?
+            .start_index = queue_index;
+        ensure!(
+            tree.dummy_input_headroom()
+                .map_err(|error| anyhow!("headroom {error:?}"))?
+                == 0
+        );
+    }
     env.set_account_data(env.tree, &data)
 }
 
