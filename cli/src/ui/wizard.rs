@@ -188,9 +188,13 @@ impl Wizard<'_> {
             "an anonymous ring hides the owner of every spend, its auditor still opens every note",
         );
         let mode = ModeName::ALL[self.ask.pick("ring mode", &labels(ModeName::ALL), 0)?];
-        let policy = match preset {
-            Some(policy) => Some(policy),
-            None => self.policy(target, rpc_url)?,
+        let policy = match (mode, preset) {
+            (ModeName::AnonymousMeasured, Some(_)) => {
+                bail!("anonymous-measured rings are audit-only")
+            }
+            (ModeName::AnonymousMeasured, None) => None,
+            (_, Some(policy)) => Some(policy),
+            (_, None) => self.policy(target, rpc_url)?,
         };
         Ok(Answers {
             name,
@@ -664,6 +668,18 @@ pub(crate) mod tests {
             run(script(&finish)).expect("wizard").mode,
             ModeName::Confidential
         );
+    }
+
+    #[test]
+    fn an_anonymous_measured_ring_skips_policy_selection() {
+        let answers = run(script_with(
+            Target::Localnet,
+            ModeName::AnonymousMeasured,
+            &[],
+        ))
+        .expect("wizard");
+        assert_eq!(answers.mode, ModeName::AnonymousMeasured);
+        assert!(answers.policy.is_none());
     }
 
     #[test]

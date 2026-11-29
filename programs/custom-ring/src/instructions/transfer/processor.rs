@@ -13,7 +13,7 @@
 //!
 //! Read after `lib.rs`. Read before `instructions/transfer/accounts.rs`, `instructions/transfer/verify.rs`.
 
-use custom_ring_interface::{InstructionTag, RailSigner, RingTransactData};
+use custom_ring_interface::{CustomRingError, InstructionTag, RailSigner, RingTransactData};
 use pinocchio::{
     error::ProgramError,
     sysvars::{clock::Clock, Sysvar},
@@ -43,6 +43,10 @@ pub fn process_transfer_ix(
         .ok_or(ProgramError::InvalidInstructionData)?;
     let transfer = RingTransactData::parse(frame, signer.rail())?;
     let data = transfer.data();
+    // The proven audit layout forces output note ring data to zero with this bit clear.
+    if ring.measured_deposits_enabled() && data.ring_data {
+        return Err(CustomRingError::FlagNotAllowed.into());
+    }
     // 3. Each account sits in the slot the statements and SPP read it from.
     let validated = TransactCheck {
         program_id,

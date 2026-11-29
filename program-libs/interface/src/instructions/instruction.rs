@@ -57,6 +57,8 @@ pub const PROOF_UNITS: u32 = 1_400_000;
 
 instruction_tags! {
     Transfer = TRANSFER: 55 => PROOF_UNITS,
+    /// Audited, actual-amount canonical SPP deposit after an external composition.
+    SettleActualOutput = SETTLE_ACTUAL_OUTPUT: 67 => PROOF_UNITS,
     Merge = MERGE: 57 => PROOF_UNITS,
     UpdateAuthority = UPDATE_AUTHORITY: 6 => ACCOUNT_UNITS,
     SetPaused = SET_PAUSED: 11 => ACCOUNT_UNITS,
@@ -86,6 +88,8 @@ pub enum RingKind {
     Anonymous,
     #[wincode(tag = 3)]
     AnonymousPolicy,
+    #[wincode(tag = 4)]
+    AnonymousMeasured,
 }
 
 impl RingKind {
@@ -94,7 +98,10 @@ impl RingKind {
     }
 
     pub const fn anonymous(self) -> bool {
-        matches!(self, Self::Anonymous | Self::AnonymousPolicy)
+        matches!(
+            self,
+            Self::Anonymous | Self::AnonymousPolicy | Self::AnonymousMeasured
+        )
     }
 }
 

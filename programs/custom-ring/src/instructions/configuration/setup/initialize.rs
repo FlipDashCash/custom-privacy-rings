@@ -19,7 +19,7 @@ use custom_ring_interface::{
     is_auditor_key,
     storage_instruction::{tag as storage_tag, InitializeTrackingIxData},
     CustomRingError, InitializeIxData, NewRing, PolicyBindingIxData, PolicyUpdate, RingKind,
-    RingMode, RingPolicy, STORAGE_PROGRAM_ID,
+    RingMode, RingPolicy, ANONYMOUS_MEASURED_MODE, STORAGE_PROGRAM_ID,
 };
 use pinocchio::{
     error::ProgramError,
@@ -110,6 +110,9 @@ pub fn process_initialize_ix(
         tracking: *tracking.address(),
     }
     .account();
+    if ix.kind == RingKind::AnonymousMeasured {
+        account.mode = ANONYMOUS_MEASURED_MODE;
+    }
     if let Some(binding) = ix.policy.as_ref().filter(|_| ix.kind.has_policy()) {
         // Sources name exactly the lists the rules reference, the pinned hash binds every later policy proof.
         let bound = TableBinding {

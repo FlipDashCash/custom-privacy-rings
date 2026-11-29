@@ -2,12 +2,12 @@ use std::fmt::Write;
 
 use anyhow::Result;
 use custom_ring_interface::{RingPolicy, RingRoles};
-use custom_ring_sdk::{live_registry, RingError, RingMode};
+use custom_ring_sdk::{live_registry, RingError};
 use solana_address::Address;
 use spr_client::Rpc;
 
 use crate::{
-    config::{redact_text, redact_url, RingConfig, RoleName, Target},
+    config::{redact_text, redact_url, ModeName, RingConfig, RoleName, Target},
     controls, deploy, line,
     policy::{print_pinned, Pinned},
     release::RingProgram,
@@ -122,7 +122,10 @@ fn print_chain(ctx: &Context) -> Result<()> {
         format_args!("{} auditor {auditor}", ring.policy_pda()),
     );
     print_roles(&config.roles);
-    line("mode", mode(config.mode));
+    line(
+        "mode",
+        ModeName::of(config.mode, config.account().measured_deposits_enabled()),
+    );
     match config.co_signer_classes {
         Some(classes) => line("co-signed classes", controls::class_names(classes)),
         None => line("co-signer", "none"),
@@ -158,13 +161,6 @@ fn print_chain(ctx: &Context) -> Result<()> {
         ),
     }
     Ok(())
-}
-
-fn mode(mode: RingMode) -> &'static str {
-    match mode {
-        RingMode::Confidential => "confidential",
-        RingMode::Anonymous => "anonymous",
-    }
 }
 
 /// The newest root each live registry holds, a proof names its revision.

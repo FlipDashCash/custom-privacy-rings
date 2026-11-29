@@ -17,8 +17,9 @@
 //! Read after `instructions/accounts/loader.rs`. Read before `prover/circuits/merge.go`.
 
 use custom_ring_interface::{
-    key_catalog::RingCircuit, CustomRingError, CustomRingMergeIxDataRef, MergePublicInput,
-    RootRead, RING_MERGE_PAYER_INDEX, RING_MERGE_RING_CONFIG_INDEX, VIEWING_PUBKEY_TAG,
+    actual_output::MEASURED_NOTE_RING_DATA_HASH, key_catalog::RingCircuit, CustomRingError,
+    CustomRingMergeIxDataRef, MergePublicInput, RootRead, RING_MERGE_PAYER_INDEX,
+    RING_MERGE_RING_CONFIG_INDEX, VIEWING_PUBKEY_TAG,
 };
 use pinocchio::{
     sysvars::{clock::Clock, Sysvar},
@@ -46,6 +47,11 @@ pub fn process_merge_ix(
 
     let mut iter = AccountIterator::new(accounts);
     let ring = load_policy(program_id, iter.next_account("ring")?)?;
+    if ring.measured_deposits_enabled()
+        && request.output_ring_data_hash == &MEASURED_NOTE_RING_DATA_HASH
+    {
+        return Err(CustomRingError::InvalidInstructionData.into());
+    }
     // 1. A merge runs no rules, a restrictive policy update cannot fail it.
     let registries = RegistrySlots {
         ring: &ring,
