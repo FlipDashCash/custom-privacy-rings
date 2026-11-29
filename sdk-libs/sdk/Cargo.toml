@@ -52,6 +52,7 @@ spr-tree = { workspace = true }
 num-bigint = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 spr-client = { workspace = true, features = ["solana-rpc"] }
+zolana-ring-client = { workspace = true, features = ["solana-rpc"] }
 http = { workspace = true }
 curve25519-dalek = "4.1"
 hex = { workspace = true }

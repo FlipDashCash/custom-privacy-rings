@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 
-import { LocalKeys, Wallet } from "@heliuslabs/spr";
+import { LocalKeys, ShieldedKeypair, SigningKey, Wallet, type Bytes32 } from "@heliuslabs/spr";
 import {
   associatedTokenAddress,
   compileUnsignedTransaction,
@@ -15,6 +15,7 @@ import {
   readOutputFrame,
   SOL_INTERFACE,
   splInterfaceWithBump,
+  ZERO_NULLIFIER_PK,
 } from "@heliuslabs/spr/internal";
 import {
   decodeTreeFees,
@@ -23,7 +24,7 @@ import {
   SPL_TOKEN_PROGRAM_ID,
   TRANSACTION_SIZE_LIMIT,
 } from "@heliuslabs/spr/interface";
-import { X25519Keypair } from "@heliuslabs/spr/keypair";
+import { ShieldedAddress, X25519Keypair } from "@heliuslabs/spr/keypair";
 import { ownerUtxoHash, SOL_MINT } from "@heliuslabs/spr/transaction";
 import { getTransferSolInstruction } from "@solana-program/system";
 import { getTransferCheckedInstruction } from "@solana-program/token";
@@ -31,6 +32,7 @@ import {
   address,
   createKeyPairSignerFromBytes,
   generateKeyPairSigner,
+  getBase58Encoder,
   getBase64EncodedWireTransaction,
   signTransactionWithSigners,
   type Address,
@@ -46,20 +48,33 @@ import {
   createRingMergeSubmission,
   createRingWithdrawalSubmission,
   fetchRingPolicy,
+  messageSignerReader,
   messageSignerSpendSigner,
   openActualOutputForAuditor,
   prepareActualOutputDescriptor,
   PreparedRingDeposit,
+  RingReaderGrantRequest,
   RingRpc,
   syncRingWallet,
   ViewingHistory,
 } from "../../src/ring/index.js";
 import { nullifierKeyMergeSealer } from "../../src/ring/advanced.js";
+import { RingAddress } from "../../src/crypto/keys/ring-address.js";
+import type { RingDepositRecipient } from "../../src/operations/payments/deposit.js";
 import { extended } from "../../src/operations/workflow/extended.js";
 import { actualOutputReservationAddresses } from "../../src/operations/payments/actual-output-reservation.js";
 import { createCustomRingClient, type CustomRingClient } from "../../src/rpc/client.js";
+import { zeroKeyNullifier } from "../../src/state/exposed-notes.js";
+import { authoritySigner } from "./localnet-kms.js";
 import { requiredEnv, type Actor } from "./live-helpers.js";
-import { airdrop, enroll, freshActor, ringKeys, settle } from "./ring-live-helpers.js";
+import {
+  airdrop,
+  enroll,
+  freshActor,
+  ringKeys,
+  settle,
+  waitForAudited,
+} from "./ring-live-helpers.js";
 
 const CU_LIMIT = 1_400_000;
 const FIXTURE_MINIMUM = 1_000n;
@@ -80,6 +95,7 @@ interface Fixture extends Endpoints {
   readonly ringRpcUrl: string;
   readonly closedServices: readonly string[];
   readonly payerFile: string;
+  readonly rustOwnerFile: string;
   readonly assetFile: string;
   readonly custodyFile: string;
   readonly kmsUrl: string;
@@ -203,12 +219,46 @@ function hold(actor: Actor, program: Address, asset: Asset): bigint {
     .reduce((total, entry) => total + entry.utxo.amount, 0n);
 }
 
-function freshWallet(client: CustomRingClient, actor: Actor): Actor {
+function freshWallet(client: CustomRingClient, actor: Pick<Actor, "signer" | "keypair">): Actor {
   return {
     signer: actor.signer,
     keypair: actor.keypair,
     wallet: new Wallet({ identity: actor.keypair.shieldedAddress() }),
     keys: LocalKeys.fromKeypair(actor.keypair, client.proofService),
+  };
+}
+
+async function fixtureActor(client: CustomRingClient, keypairFile: string): Promise<Actor> {
+  const bytes = Uint8Array.from(await readJson<number[]>(keypairFile));
+  const seed = bytes.slice(0, 32) as Bytes32;
+  try {
+    const signer = await createKeyPairSignerFromBytes(bytes);
+    const keypair = ShieldedKeypair.fromKeypair(SigningKey.fromEd25519Bytes(seed));
+    return freshWallet(client, { signer, keypair });
+  } finally {
+    bytes.fill(0);
+    seed.fill(0);
+  }
+}
+
+async function keyedRecipient(actor: Actor, ringProgramId: Address) {
+  const keys = ringKeys(actor);
+  return { kind: "anonymous" as const, keys, listSalt: await keys.listSalt(ringProgramId) };
+}
+
+function zeroKeyRecipient(actor: Actor, ringProgramId: Address) {
+  const holder = actor.keypair.shieldedAddress();
+  return {
+    kind: "anonymousPayment" as const,
+    to: new RingAddress({
+      recipient: ShieldedAddress.fromPublicKeys(
+        holder.signingPublicKey,
+        ZERO_NULLIFIER_PK as Bytes32,
+        holder.viewingPublicKey,
+      ),
+      ringProgramId,
+      listSalt: ZERO_HASH as Bytes32,
+    }),
   };
 }
 
@@ -227,6 +277,238 @@ function ledger(actor: Actor, ring: Address) {
     0n,
   ).withRing(ring);
   return AnonymousWallet.create(actor.wallet, history);
+}
+
+interface HolderDeposit {
+  readonly asset: Asset;
+  readonly amount: bigint;
+  readonly zeroKey: boolean;
+  readonly signature: Signature;
+  readonly slot: bigint;
+}
+
+async function seedHolderDeposit(
+  client: CustomRingClient,
+  ringProgramId: Address,
+  payer: TransactionPartialSigner,
+  recipient: Exclude<RingDepositRecipient, { kind: "confidential" }>,
+  deposit: Omit<HolderDeposit, "signature" | "slot">,
+): Promise<HolderDeposit> {
+  const { asset, amount } = deposit;
+  const depositor = await generateKeyPairSigner();
+  const tokenProgram = asset.tokenProgram;
+  const keepLamports = 1_000_000n;
+  const spl =
+    tokenProgram === undefined
+      ? undefined
+      : {
+          tokenProgram,
+          source: await associatedTokenAddress(payer.address, asset.mint, tokenProgram),
+          execution: await associatedTokenAddress(depositor.address, asset.mint, tokenProgram),
+        };
+  if (spl !== undefined) {
+    const setup = await createAssociatedTokenAccountInstruction({
+      payer,
+      owner: depositor.address,
+      mint: asset.mint,
+      tokenProgram: spl.tokenProgram,
+    });
+    expect((await land(client, payer, [setup], [], 200_000)).meta.err).toBeNull();
+  }
+  const funding =
+    spl === undefined
+      ? getTransferSolInstruction({
+          source: payer,
+          destination: depositor.address,
+          amount: amount + keepLamports,
+        })
+      : getTransferCheckedInstruction(
+          {
+            source: spl.source,
+            mint: asset.mint,
+            destination: spl.execution,
+            authority: payer,
+            amount,
+            decimals: 0,
+          },
+          { programAddress: spl.tokenProgram },
+        );
+  const descriptor = await prepareActualOutputDescriptor({
+    client,
+    ringProgramId,
+    feePayer: payer.address,
+    depositor,
+    recipient,
+    asset: asset.mint,
+    ...(spl === undefined
+      ? {}
+      : { splTokenAccount: spl.execution, splTokenProgram: spl.tokenProgram }),
+  });
+  const instruction = await buildSettleActualOutputInstruction({
+    descriptor,
+    authority: depositor.address,
+    reservationPayer: payer.address,
+    minimumOutput: amount,
+    ...(spl === undefined
+      ? { keepLamports }
+      : { sourceTokenAccount: spl.execution, tokenProgram: spl.tokenProgram }),
+  });
+  const vault = spl === undefined ? SOL_INTERFACE : (await splInterfaceWithBump(asset.mint))[0];
+  const beforeVault = await balance(client, vault, asset);
+  const result = await land(client, payer, [funding, instruction], [depositor]);
+  expect(result.meta.err).toBeNull();
+  expect((await balance(client, vault, asset)) - beforeVault).toBe(amount);
+  expect(await balance(client, spl?.execution ?? depositor.address, asset)).toBe(
+    spl === undefined ? keepLamports : 0n,
+  );
+  metric("cross-client fixture settlement", {
+    asset: asset.name,
+    zeroKey: deposit.zeroKey,
+    amount: String(amount),
+    signature: result.signature,
+    slot: String(result.slot),
+  });
+  return { ...deposit, signature: result.signature, slot: result.slot };
+}
+
+async function checkMeasuredHistory(
+  client: CustomRingClient,
+  holder: Actor,
+  ringProgramId: Address,
+  deposits: readonly HolderDeposit[],
+) {
+  const recovered = freshWallet(client, holder);
+  const document = ledger(recovered, ringProgramId);
+  await scan(client, recovered, document);
+  return deposits.map((deposit) => {
+    const { asset, amount, zeroKey } = deposit;
+    const note = document
+      .notes()
+      .find((entry) => entry.utxo.asset === asset.mint && entry.utxo.amount === amount);
+    if (note === undefined) throw new Error(`missing measured ${asset.name} note`);
+    const owner = recovered.keypair.shieldedAddress();
+    const nullifierPk = zeroKey ? (ZERO_NULLIFIER_PK as Bytes32) : owner.nullifierPublicKey;
+    expect(note.spent).toBe(false);
+    expect(note.ringDataHash).toEqual(MEASURED_HASH);
+    expect(
+      note.utxo.hash(nullifierPk, note.outputContext.treeId, undefined, note.ringDataHash),
+    ).toEqual(note.outputContext.hash);
+    const hash = note.outputContext.hash;
+    const nullifier = zeroKey
+      ? zeroKeyNullifier(hash, note.utxo.blinding)
+      : note.utxo.nullifier(hash, recovered.keypair.nullifierKey());
+    expect(nullifier).toEqual(note.nullifier);
+    const holding = document.balances().get(asset.mint);
+    expect(holding?.spendable).toBe(
+      deposits
+        .filter((entry) => entry.asset.mint === asset.mint && !entry.zeroKey)
+        .reduce((sum, entry) => sum + entry.amount, 0n),
+    );
+    expect(holding?.exposedIfSpent).toBe(
+      deposits
+        .filter((entry) => entry.asset.mint === asset.mint && entry.zeroKey)
+        .reduce((sum, entry) => sum + entry.amount, 0n),
+    );
+    return { ...deposit, commitment: hash, nullifierPk };
+  });
+}
+
+async function checkRingRpcHistory(
+  fixture: Fixture,
+  ringRpc: RingRpc,
+  holder: Actor,
+  ringProgramId: Address,
+  deposits: Awaited<ReturnType<typeof checkMeasuredHistory>>,
+) {
+  const target = {
+    cluster: getBase58Encoder().encode(fixture.genesisHash) as Bytes32,
+    service: (await ringRpc.health()).servicePublicKey,
+    ringProgramId,
+  };
+  const auditor = await generateKeyPairSigner();
+  const wallet = holder.signer.address;
+  const query = { target, wallet, signer: messageSignerReader(holder.signer) };
+  await expect(
+    ringRpc.getWalletStatus({
+      ...query,
+      signer: messageSignerReader(auditor),
+    }),
+  ).rejects.toMatchObject({ code: "RING_RPC" });
+  await ringRpc.setReaderGrant(
+    await RingReaderGrantRequest.forGrant(target, {
+      reader: auditor.address,
+      action: "grant",
+    }).sign(authoritySigner()),
+  );
+
+  for (const deposit of deposits) {
+    const row = await waitForAudited(ringRpc, target, auditor, deposit.signature);
+    expect(row.slot).toBe(deposit.slot);
+    expect(row.realInputs).toBe(0);
+    expect(row.nullifiers).toHaveLength(0);
+    expect(row.withdrawals).toHaveLength(0);
+    expect(row.spenders).toHaveLength(0);
+    expect(row.signers).not.toContain(wallet);
+    expect(row.payloadErrors).toHaveLength(0);
+    expect(row.outputs).toHaveLength(1);
+    const output = row.outputs[0];
+    expect(output?.outputContext.hash).toEqual(deposit.commitment);
+    expect(output?.opening).toMatchObject({
+      kind: "ring",
+      utxo: { mint: deposit.asset.mint, amount: deposit.amount, ringDataHash: MEASURED_HASH },
+    });
+  }
+  const auditedQuery = {
+    target,
+    signer: messageSignerReader(auditor),
+    utxoHashes: deposits.map(({ commitment }) => commitment),
+  };
+  // Signed history reads do not populate the service's periodic UTXO backfill.
+  await expect
+    .poll(
+      async () => {
+        const page = await ringRpc.getAuditedUtxos(auditedQuery);
+        return page.utxos.filter((utxo) => utxo !== undefined).length;
+      },
+      { timeout: 120_000, interval: 1_000 },
+    )
+    .toBe(deposits.length);
+  const utxos = await ringRpc.getAuditedUtxos(auditedQuery);
+  const activity = await ringRpc.getWalletActivity(query);
+  const status = await ringRpc.getWalletStatus(query);
+  expect(status.enrollment).toBe("applied");
+  for (const [index, deposit] of deposits.entries()) {
+    const { amount, asset, commitment, signature, zeroKey } = deposit;
+    expect(utxos.utxos[index]).toMatchObject({
+      signature,
+      utxoHash: commitment,
+      utxo: { amount, mint: asset.mint, ringDataHash: MEASURED_HASH },
+    });
+    const item = activity.items.find((entry) => entry.signature === signature);
+    expect(item?.view).toMatchObject({ role: "recipient", withdrawals: [] });
+    expect(item?.view.outputs).toHaveLength(1);
+    expect(item?.view.outputs[0]?.outputContext.hash).toEqual(commitment);
+    expect(status.notes.find((note) => note.signature === signature)).toMatchObject({
+      amount,
+      mint: asset.mint,
+      ringDataHash: MEASURED_HASH,
+      nullifierPk: deposit.nullifierPk,
+      status: zeroKey ? "exposedIfSpent" : "unspent",
+      utxoHash: commitment,
+    });
+    expect(status.historyThrough).toBeGreaterThanOrEqual(deposit.slot);
+  }
+  expect(new Map(status.balances.map(({ mint, amount }) => [mint, amount]))).toEqual(
+    new Map(
+      deposits.filter(({ zeroKey }) => !zeroKey).map(({ asset, amount }) => [asset.mint, amount]),
+    ),
+  );
+  metric("signed Ring RPC history", {
+    wallet: wallet,
+    transactions: deposits.length,
+    historyThrough: String(status.historyThrough),
+    balances: status.balances.map(({ mint, amount }) => ({ mint, amount: String(amount) })),
+  });
 }
 
 async function auditKey(fixture: Fixture): Promise<X25519Keypair> {
@@ -278,16 +560,13 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       Uint8Array.from(await readJson<number[]>(fixture.payerFile)),
     );
     const owner = await freshActor(client);
+    const rustOwner = await fixtureActor(client, fixture.rustOwnerFile);
     const exitPayer = await generateKeyPairSigner();
     const exitRecipient = await generateKeyPairSigner();
     await airdrop(client, exitPayer.address);
 
     const solAmount = 2_000_000n;
-    const depositRecipient = {
-      kind: "anonymous",
-      keys: ringKeys(owner),
-      listSalt: await ringKeys(owner).listSalt(ringProgramId),
-    } as const;
+    const depositRecipient = await keyedRecipient(owner, ringProgramId);
     const ordinary = await PreparedRingDeposit.prepare({
       client,
       ringProgramId,
@@ -604,6 +883,32 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
     prepareRingSpp.mockRestore();
     prepareReservation.mockRestore();
 
+    const rustRecipient = await keyedRecipient(rustOwner, ringProgramId);
+    const rustSolAmount = 4_100_000n;
+    const rustDeposits = [
+      await seedHolderDeposit(client, ringProgramId, payer, rustRecipient, {
+        asset: sol,
+        amount: rustSolAmount,
+        zeroKey: false,
+      }),
+      await seedHolderDeposit(client, ringProgramId, payer, rustRecipient, {
+        asset: { name: "classic SPL", mint: address(classic), tokenProgram: SPL_TOKEN_PROGRAM_ID },
+        amount: 2_300n,
+        zeroKey: false,
+      }),
+      await seedHolderDeposit(
+        client,
+        ringProgramId,
+        payer,
+        zeroKeyRecipient(rustOwner, ringProgramId),
+        {
+          asset: sol,
+          amount: 2_432_198n,
+          zeroKey: true,
+        },
+      ),
+    ];
+
     const auditor = await auditKey(fixture);
     try {
       const policy = await fetchRingPolicy(client, ringProgramId);
@@ -644,6 +949,9 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
 
     const ringRpc = new RingRpc(loopback(fixture.ringRpcUrl), { allowInsecureHttp: true });
     await enroll({ owner, ring: { client, ringProgramId, ringRpc } });
+    await enroll({ owner: rustOwner, ring: { client, ringProgramId, ringRpc } });
+    const rpcDeposits = await checkMeasuredHistory(client, rustOwner, ringProgramId, rustDeposits);
+    await checkRingRpcHistory(fixture, ringRpc, rustOwner, ringProgramId, rpcDeposits);
     await promisify(execFile)(fixture.switchCommand);
     for (const service of fixture.closedServices)
       await expect(
@@ -664,6 +972,36 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       },
       originReads,
     );
+    const independentDeposits = await checkMeasuredHistory(
+      independent,
+      rustOwner,
+      ringProgramId,
+      rustDeposits,
+    );
+    expect(independentDeposits).toEqual(rpcDeposits);
+    const zeroControl = freshWallet(independent, rustOwner);
+    await scan(independent, zeroControl, ledger(zeroControl, ringProgramId));
+    await expect(
+      createRingWithdrawalSubmission({
+        client: independent,
+        ringProgramId,
+        wallet: zeroControl.wallet,
+        keys: ringKeys(zeroControl),
+        feePayer: exitPayer.address,
+        recipient: exitRecipient.address,
+        asset: SOL_MINT,
+        amount: rustSolAmount + 1n,
+        anonymous: { signer: messageSignerSpendSigner(zeroControl.signer), reply: null },
+      }),
+    ).rejects.toMatchObject({
+      code: "RING_BUILD_WITHDRAWAL",
+      causeCode: "RING_UNFUNDED_PAST_EXPOSURE",
+    });
+    metric("independent measured recovery", {
+      notes: independentDeposits.length,
+      unspent: String(rustSolAmount),
+      exposedIfSpent: "2432198",
+    });
     const recovered = freshWallet(independent, owner);
     const document = ledger(recovered, ringProgramId);
     await scan(independent, recovered, document);

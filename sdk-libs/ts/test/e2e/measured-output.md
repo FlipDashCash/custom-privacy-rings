@@ -4,8 +4,11 @@ Run this opt-in test against a disposable ledger with transaction history and
 Solana transaction v1 enabled. The test funds execution accounts in the same
 transaction as settlement. It checks finalized vault credit, the tree, and the
 one-use SPP address reservation. It then opens the SPP events with the test auditor
-key, merges ordinary and measured SOL notes, and withdraws SOL, classic SPL and both fixture Token-2022 assets from a fresh
-wallet using independently replayed providers.
+key, verifies signed Ring RPC reads, merges ordinary and measured SOL notes,
+and withdraws SOL, classic SPL and both fixture Token-2022 assets from a fresh
+wallet using independently replayed providers. A separate fixture holder
+keeps its measured SOL and classic SPL notes for the Rust SDK withdrawals.
+Both clients recover the zero-key note as exposed if spent.
 
 ## Build and start the fixture
 
@@ -24,10 +27,14 @@ wallet using independently replayed providers.
 3. Use the recipe's CLI initialization with `mode = "anonymous-measured"` in
    `ring.toml` and an empty policy. On this ledger the Ring must be active,
    its records registry pristine, and its enrollment writer funded. Enable
-   enrollments for the fixture Ring. Use single-Ring custody with the
-   `records` profile of `tools/localnet-custody.sh`. The test pays network
-   fees with its own validator-funded keys.
-4. Create a new validator-funded keypair and the test mints below. Use a
+   enrollments for the fixture Ring. Use single-Ring custody and start Ring
+   RPC with `--reader-grants database` so signed grants leave the on-chain
+   records registry pristine. Provision the manifest with the `relay`
+   profile of `tools/localnet-custody.sh` to generate `grant_rows`, and set
+   `fee_payer` to `null` before starting the service. The clients pay
+   network fees with validator-funded keys.
+4. Create a new validator-funded payer, a separate disposable Rust holder
+   keypair, and the test mints below. Use a
    dedicated Solana config file with the same RPC URL and the new payer
    keypair before running the commands.
 
@@ -66,6 +73,7 @@ Keep the fixture and all local key files outside the source tree.
 | `rpcUrl`, `indexerUrl`, `proverUrl`, `ringRpcUrl`, `kmsUrl` | Primary HTTP loopback origins                                                                                         |
 | `genesisHash`, `tree`, `ringProgram`                        | The fresh validator's genesis hash, snapshot tree and active Ring program                                             |
 | `payerFile`, `assetFile`, `custodyFile`                     | Absolute paths to the validator-funded payer JSON keypair, `assets.json`, and the local KMS Ring RPC custody manifest |
+| `rustOwnerFile`                                             | Absolute path to a fresh, disposable Solana JSON keypair for the independent Rust holder                              |
 | `closedServices`                                            | Primary Photon, Ring Indexer, prover, Ring RPC and test KMS origins that the switch will stop                         |
 | `switchCommand`                                             | Absolute path to an executable that switches to independent providers                                                 |
 | `independentNetworkFile`                                    | Absolute path where the switch writes the independent RPC, indexer and prover origins                                 |
@@ -81,11 +89,27 @@ object with `rpcUrl`, `indexerUrl` and `proverUrl` and return. The project
 recipes provide the primary launch arguments. Use `/readiness`,
 `/ready` and `/health` for Photon, the indexer and the prover respectively.
 
+Run the TypeScript test from the repository root with the Localnet KMS endpoint
+and the operator manifest's policy signer reference. The reference contains the
+public address and local KMS key identifier.
+
 ```sh
-cd sdk-libs/ts
-RING_MEASURED_CONTEXT=/absolute/path/to/context.json \
-  npx vitest run test/e2e/ring-measured-output.live.test.ts
+export RING_MEASURED_CONTEXT=/absolute/path/to/context.json
+export RING_RPC_LOCALNET_KMS=127.0.0.1:PORT
+export RING_AUTHORITY_SIGNER="$(jq -cer .policy /absolute/path/to/operator.json)"
+(cd sdk-libs/ts && npx vitest run test/e2e/ring-measured-output.live.test.ts)
+
+cargo +1.98.1 test --locked -p custom-ring-sdk --features solana-rpc \
+  --test measured_recovery_live -- --ignored --nocapture --test-threads=1
 ```
+
+For the CLI check, use the same Rust holder as `keys/sender-keypair.json` in a
+fresh CLI directory. Configure `ring.toml` with the independent endpoints and
+run `zolana-ring --config "$RING_CONFIG" balance` for SOL and
+`zolana-ring --config "$RING_CONFIG" balance --mint "$CLASSIC_MINT"` for SPL.
+Do this before the Rust SDK test and repeat from an empty CLI directory afterward.
+The spendable balances start at 4,100,000 lamports and 2,300 token units and
+end at zero. The exposed SOL balance is 2,432,198 lamports.
 
 The test reports finalized settlement and withdrawal signatures, exact amounts
 in atomic units, signed sizes, compute units and fees. Stop the fixture's
