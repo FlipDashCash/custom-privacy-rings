@@ -213,7 +213,7 @@ impl<
             Rail::History => {
                 let scan = AnonymousSync::new(keys, assets)
                     .with_indexer_config(self.sync.config)
-                    .fetch_wallet(self.sources.indexer, self.wallet)
+                    .fetch_wallet_with_sources(&self.sources, self.wallet)
                     .await?;
                 let unknown_mints = scan.decrypted().unknown_mints.clone();
                 self.wallet.absorb(scan)?;

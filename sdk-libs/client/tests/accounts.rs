@@ -16,8 +16,8 @@ use custom_ring_interface::{
     },
     ApplyRecordsIxData, CustomRingError, CustomRingProof, NewRing, PolicyUpdate, RecordWriteData,
     RingAccount, RingMode, RingPolicy, RingRole, RingRoles, SourceSlot, WriteRecordsIxData,
-    MEMBER_REGISTRY_EMPTY_ROOT, N_SOURCE_SLOTS, READER_KEY_ED25519, ROOT_HISTORY,
-    STORAGE_PROGRAM_ID, TAGGED_X25519_KEY_LEN, VIEWING_PUBKEY_TAG,
+    ANONYMOUS_MEASURED_MODE, MEMBER_REGISTRY_EMPTY_ROOT, N_SOURCE_SLOTS, READER_KEY_ED25519,
+    ROOT_HISTORY, STORAGE_PROGRAM_ID, TAGGED_X25519_KEY_LEN, VIEWING_PUBKEY_TAG,
 };
 use serde_json::{json, Value};
 use solana_address::Address;
@@ -87,9 +87,15 @@ fn decode_needs_the_owner_the_length_and_the_discriminator() {
 }
 
 #[test]
-fn decode_refuses_values_no_setter_writes() {
+fn decode_accepts_the_immutable_measured_mode_and_refuses_unknown_modes() {
     let mut mode = *ring(Address::default());
-    mode.mode = 3;
+    assert!(!mode.measured_deposits_enabled());
+    mode.mode = ANONYMOUS_MEASURED_MODE;
+    let opted_in = RingPolicy::decode(&PROGRAM, &PROGRAM, bytemuck::bytes_of(&mode)).unwrap();
+    assert_eq!(opted_in.mode(), Ok(RingMode::Anonymous));
+    assert!(opted_in.measured_deposits_enabled());
+
+    mode.mode = ANONYMOUS_MEASURED_MODE + 1;
     assert!(RingPolicy::decode(&PROGRAM, &PROGRAM, bytemuck::bytes_of(&mode)).is_none());
     assert_eq!(mode.mode(), Err(CustomRingError::InvalidRingMode));
 }

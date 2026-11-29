@@ -20,7 +20,8 @@ use crate::{
     encryption::auditor_view_tag,
     error::RowDisposition,
     history::{HistoryCursor, HistoryPosition, HistoryQuery, HistoryStream, PageEnd},
-    origin::{ConfirmedEventKind, RingOrigin, TransactionOrigin},
+    open_measured_deposit_for_auditor,
+    origin::{ConfirmedEventKind, FinalizedTransactionOrigin, RingOrigin, TransactionOrigin},
     types::AuditedTransaction,
     AsyncRingIndexer, AuditError, RegisteredKeys,
 };
@@ -214,6 +215,7 @@ pub struct RingScan {
     max_pages: NonZeroUsize,
     indexer_config: Option<IndexerRpcConfig>,
     tracking_registry: Option<Address>,
+    measured_deposits: bool,
 }
 
 impl RingScan {
@@ -227,6 +229,7 @@ impl RingScan {
             max_pages: DEFAULT_MAX_PAGES,
             indexer_config: None,
             tracking_registry: None,
+            measured_deposits: false,
         }
     }
 
@@ -243,6 +246,12 @@ impl RingScan {
     /// The rail a ring `Transact` frame parses under.
     pub fn with_mode(mut self, mode: RingMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Measured deposits publish no auditor message tag. Read them with `audit_finalized`.
+    pub fn with_measured_deposits(mut self) -> Self {
+        self.measured_deposits = true;
         self
     }
 
@@ -292,16 +301,50 @@ impl RingScan {
         origin: &O,
     ) -> Result<AuditedPage, AuditError> {
         self.auditor_key = auditor.pubkey();
-        let mode = self.mode;
-        let ring = self.ring_program_id;
-        let registry = self.tracking_registry;
+        if self.measured_deposits {
+            return Err(AuditError::Unavailable {
+                signature: Signature::default(),
+                message: "measured audit requires finalized Solana RPC history".into(),
+            });
+        }
+        let (mode, ring, registry) = (self.mode, self.ring_program_id, self.tracking_registry);
         let page = self.confirmed(indexer, origin).await?;
+        Self::open_page(auditor, indexer, origin, mode, ring, registry, page).await
+    }
+
+    /// The origin must read finalized transactions independently of the indexer projection.
+    pub async fn audit_finalized<I: AsyncRpc + AsyncRingIndexer, O: FinalizedTransactionOrigin>(
+        mut self,
+        auditor: &X25519Keypair,
+        indexer: &I,
+        rpc: &impl AsyncRpc,
+        origin: &O,
+    ) -> Result<AuditedPage, AuditError> {
+        self.auditor_key = auditor.pubkey();
+        let (mode, ring, registry) = (self.mode, self.ring_program_id, self.tracking_registry);
+        let page = self.confirmed(indexer, origin).await?;
+        Self::open_page(auditor, indexer, rpc, mode, ring, registry, page).await
+    }
+
+    async fn open_page<I: AsyncRingIndexer>(
+        auditor: &X25519Keypair,
+        indexer: &I,
+        rpc: &impl AsyncRpc,
+        mode: RingMode,
+        ring: Address,
+        registry: Option<Address>,
+        page: ScanPage<(ShieldedTransaction, RingOrigin)>,
+    ) -> Result<AuditedPage, AuditError> {
         let mut transactions = Vec::with_capacity(page.transactions.len());
         let mut skipped = page.skipped;
         for (transaction, confirmed) in &page.transactions {
-            let opened = confirmed
-                .audit_frame(mode)
-                .and_then(|frame| TransactionAudit::new(transaction, frame).run(auditor));
+            let opened = if confirmed.event.kind() == ConfirmedEventKind::MeasuredDeposit {
+                open_measured_deposit_for_auditor(transaction, confirmed, auditor)
+            } else {
+                confirmed
+                    .audit_frame(mode)
+                    .and_then(|frame| TransactionAudit::new(transaction, frame).run(auditor))
+            };
             match opened {
                 Ok(audited) => transactions.push(audited),
                 Err(error) => skipped.push(SkippedRow::of(transaction, error)?),
@@ -319,7 +362,7 @@ impl RingScan {
                 registry,
                 owners: &owners,
             }
-            .read(origin, indexer)
+            .read(rpc, indexer)
             .await?;
             for audited in &mut transactions {
                 audited.resolve_owners(ring, |owner| keys.get(owner).copied())?;
@@ -338,6 +381,33 @@ impl RingScan {
         indexer: &I,
         origin: &O,
     ) -> Result<ScanPage<(ShieldedTransaction, RingOrigin)>, AuditError> {
+        if self.measured_deposits {
+            return RingHistory {
+                ring: self.ring_program_id,
+                kinds: &[
+                    ConfirmedEventKind::Transfer,
+                    ConfirmedEventKind::MeasuredDeposit,
+                ],
+                cursor: self.cursor,
+                page_size: self.page_size,
+                max_pages: self.max_pages,
+                indexer_config: self.indexer_config,
+            }
+            .bound(indexer, origin)
+            .await
+            .and_then(|mut page| {
+                page.transactions
+                    .retain(|(_, origin)| origin.requires_audit());
+                let tag = auditor_view_tag(&self.auditor_key);
+                if page.transactions.iter().any(|(row, origin)| {
+                    origin.event.kind() == ConfirmedEventKind::Transfer
+                        && !row.messages.iter().any(|message| message.view_tag == tag)
+                }) {
+                    return Err(AuditError::MissingAuditorMessage);
+                }
+                Ok(page)
+            });
+        }
         let view_tag = auditor_view_tag(&self.auditor_key);
         let query = HistoryQuery {
             ring: self.ring_program_id,
@@ -374,7 +444,8 @@ impl RingScan {
             let Some(confirmed) = origins.read(&tx).await? else {
                 continue;
             };
-            if confirmed.requires_audit() {
+            if confirmed.event.kind() == ConfirmedEventKind::Transfer && confirmed.requires_audit()
+            {
                 confirmed.bind_transaction(&mut tx, self.ring_program_id)?;
                 if !tx
                     .messages

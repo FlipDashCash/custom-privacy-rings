@@ -31,6 +31,7 @@ use zolana_ring_keys::{bootstrap_slot_tag, RingAddress};
 use zolana_ring_policy::Member;
 
 use crate::{
+    actual_output::{ActualOutputDescriptorParams, MeasuredCertificate},
     client::{RingClient, RingIndexerBackend},
     co_signer::CoSignerChoice,
     pipeline::{
@@ -431,6 +432,52 @@ impl DepositRecipient<'_> {
 }
 
 impl PreparedRingDeposit {
+    pub(crate) async fn draw_measured(
+        params: &ActualOutputDescriptorParams<'_>,
+        tree_id: u16,
+        rpc: &(impl AsyncRpc + ?Sized),
+    ) -> Result<Self, RingError> {
+        let recipient = DepositRecipient::AnonymousPayment {
+            to: params.recipient,
+            request_tag: Some(params.request_tag),
+        };
+        let (address, list_salt) = recipient.address(params.ring, true)?;
+        let mint = mint_of(rpc, params.asset).await?;
+        Self::draw(DepositTerms {
+            ring: params.ring,
+            mode: RingMode::Anonymous,
+            tree_id,
+            fee_payer: params.reservation_payer,
+            depositor: params.authority,
+            cosigner: None,
+            outputs: vec![NoteTerms {
+                recipient: address,
+                mint,
+                amount: 1,
+                list_salt,
+                request_tag: recipient.request_tag(),
+            }],
+            legs: vec![DepositLeg {
+                asset: params.asset,
+                mint,
+                amount: 1,
+            }],
+            tags: None,
+        })
+    }
+
+    pub(crate) async fn prove_measured_certificate<R: AsyncRpc, I: RingIndexerBackend>(
+        &self,
+        client: &RingClient<R, I>,
+    ) -> Result<MeasuredCertificate, RingError> {
+        let (DepositTransfer::Anonymous(transfer), [note]) =
+            (self.transfer()?, self.terms.outputs.as_slice())
+        else {
+            return Err(RingError::AnonymousDepositUntagged);
+        };
+        transfer.prove_measured_certificate(client, note.mint).await
+    }
+
     /// The same deposit under a new sender and dummy input, nothing here reads a chain value.
     pub fn fresh_attempt(&self) -> Result<Self, RingError> {
         Ok(Self {

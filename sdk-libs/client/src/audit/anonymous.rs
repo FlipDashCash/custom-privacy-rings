@@ -290,7 +290,9 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         history: &ViewingHistory,
     ) -> Result<AnonymousScan, AnonymousError> {
         let wallet = AnonymousWallet::new(history.clone());
-        let mut scan = self.recover_wallet(indexer, &wallet).await?;
+        let mut scan = self
+            .recover_wallet(indexer, &wallet, origin_required)
+            .await?;
         scan.expected_revision = None;
         Ok(scan)
     }
@@ -302,7 +304,22 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         indexer: &I,
         wallet: &AnonymousWallet,
     ) -> Result<AnonymousScan, AnonymousError> {
-        self.recover_wallet(indexer, wallet).await
+        self.recover_wallet(indexer, wallet, origin_required).await
+    }
+
+    /// Resumes wallet history using finalized Solana provenance for measured notes.
+    pub async fn fetch_wallet_with_sources<
+        I: AsyncRpc + ?Sized,
+        O: crate::FinalizedTransactionOrigin + ?Sized,
+    >(
+        self,
+        sources: &crate::RingWalletSources<'_, I, O>,
+        wallet: &AnonymousWallet,
+    ) -> Result<AnonymousScan, AnonymousError> {
+        self.recover_wallet(sources.indexer, wallet, async |row| {
+            crate::origin::verify_finalized_transfer(sources.origin, row).await
+        })
+        .await
     }
 
     pub async fn full_scan<I: AsyncRpc + ?Sized>(
@@ -311,12 +328,39 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         history: &ViewingHistory,
         ring: Address,
     ) -> Result<AnonymousScan, AnonymousError> {
+        self.full_scan_verified(indexer, history, ring, origin_required)
+            .await
+    }
+
+    /// Scans the Ring from its start and verifies any recovered proofless output.
+    pub async fn full_scan_with_sources<
+        I: AsyncRpc + ?Sized,
+        O: crate::FinalizedTransactionOrigin + ?Sized,
+    >(
+        &self,
+        sources: &crate::RingWalletSources<'_, I, O>,
+        history: &ViewingHistory,
+        ring: Address,
+    ) -> Result<AnonymousScan, AnonymousError> {
+        self.full_scan_verified(sources.indexer, history, ring, async |row| {
+            crate::origin::verify_finalized_transfer(sources.origin, row).await
+        })
+        .await
+    }
+
+    async fn full_scan_verified<I: AsyncRpc + ?Sized>(
+        &self,
+        indexer: &I,
+        history: &ViewingHistory,
+        ring: Address,
+        verify_origin: impl AsyncFn(&mut ShieldedTransaction) -> Result<(), AuditError>,
+    ) -> Result<AnonymousScan, AnonymousError> {
         let wallet = AnonymousWallet::new(history.clone());
         let sync = Self {
             full_ring: Some(ring),
             ..*self
         };
-        let mut scan = sync.recover_wallet(indexer, &wallet).await?;
+        let mut scan = sync.recover_wallet(indexer, &wallet, verify_origin).await?;
         scan.expected_revision = None;
         Ok(scan)
     }
@@ -355,6 +399,13 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
             sender_claims: Vec::new(),
         })
     }
+}
+
+async fn origin_required(row: &mut ShieldedTransaction) -> Result<(), AuditError> {
+    Err(AuditError::Unavailable {
+        signature: row.tx_signature,
+        message: "proofless recovery requires finalized Solana RPC history".into(),
+    })
 }
 
 /// One history query, every entry listed shares its position and pays one read.
