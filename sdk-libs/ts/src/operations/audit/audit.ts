@@ -32,6 +32,7 @@ import {
   RecordKind,
   type AuditEnvelope,
   type EntryRecord,
+  type OutputRecord,
 } from "../../protocol/codec/audit-stream.js";
 import {
   recipientKeyRegion,
@@ -58,6 +59,7 @@ import { x25519FromU } from "../../crypto/keys/x25519.js";
 import { ringBodyOutput } from "../../protocol/transaction/output.js";
 
 import { RingError } from "../../protocol/error.js";
+import { openMeasuredAuditRecord } from "../../state/actual-output-recovery.js";
 import { zeroKeyNullifier } from "../../state/exposed-notes.js";
 import type { SkippedRingTransaction } from "../../rpc/ring-rpc.js";
 import {
@@ -733,7 +735,17 @@ function openedHistory(input: HistoryAudit): readonly OpenedTransfer[] {
   }
   const opened: OpenedTransfer[] = [];
   for (const confirmed of input.history) {
-    if (confirmed.kind !== "transfer") continue;
+    if (confirmed.kind === "merge") continue;
+    if (confirmed.kind === "measuredDeposit") {
+      const audited = rows.attempt(confirmed.transaction, () =>
+        auditMeasuredDeposit(confirmed, input.auditor),
+      );
+      if (audited !== undefined) {
+        indexOutputs(known, audited);
+        opened.push({ audited, senderNamed: false });
+      }
+      continue;
+    }
     const audited = rows.attempt(confirmed.transaction, () =>
       auditRingTransaction({
         auditor: input.auditor,
@@ -749,6 +761,38 @@ function openedHistory(input: HistoryAudit): readonly OpenedTransfer[] {
     opened.push({ audited, senderNamed: isAnonymousFrame(confirmed.rail) });
   }
   return opened;
+}
+
+/** Only the landed note enters history; the amount-one output and zero change are synthetic. */
+function auditMeasuredDeposit(
+  confirmed: Extract<ConfirmedRingTransaction, { kind: "measuredDeposit" }>,
+  auditor: X25519Keypair,
+): AuditedRingTransaction {
+  const { transaction, deposit } = confirmed;
+  const [slot] = transaction.outputSlots;
+  if (slot === undefined) throw auditRefusal("measured deposit output");
+  const { record, txViewingPublicKey } = openMeasuredAuditRecord(deposit, auditor);
+  if (record.kind !== RecordKind.ring) throw auditRefusal("measured deposit record");
+  const opened = openSlotRecord(
+    { ringId: ringIdField(deposit.ringProgramId), anonymous: true },
+    slot,
+    record,
+  );
+  return Object.freeze({
+    signature: transaction.txSignature,
+    slot: transaction.slot,
+    txViewingPublicKey,
+    outputs: opened.ok
+      ? [{ slotIndex: 0, outputContext: slot.outputContext, opening: opened.opening }]
+      : [],
+    payloadErrors:
+      opened.ok && opened.payload
+        ? []
+        : [{ slotIndex: 0, kind: opened.ok ? ("commitment" as const) : opened.kind }],
+    outputCommitments: [slot.outputContext.hash],
+    inputs: [],
+    entries: [],
+  });
 }
 
 function settledHistory(
@@ -876,6 +920,16 @@ function openSlot(
     return equalBytes(dummyUtxoHash(treeId, reader.dummyBlinding(slot)), context.hash)
       ? Object.freeze({ ok: true, opening: DUMMY, payload: true })
       : COMMITMENT;
+  return openSlotRecord(reader, output, record);
+}
+
+function openSlotRecord(
+  reader: Pick<SlotReader, "ringId" | "anonymous">,
+  output: IndexedShieldedTransaction["outputSlots"][number],
+  record: OutputRecord,
+): SlotOpening {
+  const context = output.outputContext;
+  const treeId = outputTreeId(context);
   // 2. An exit carries its key and a ring output's bit names the zero key. `resolveRingOwners`
   // applies any other key after decryption.
   const { key } = record;
@@ -917,7 +971,7 @@ function openSlot(
 }
 
 function ringOpening(
-  reader: SlotReader,
+  reader: Pick<SlotReader, "anonymous">,
   output: IndexedShieldedTransaction["outputSlots"][number],
   utxo: AuditedUtxo,
 ): OutputOpening {

@@ -357,6 +357,9 @@ export function fitBudget(
     : { priorityFeeLamports: frame.priorityFeeLamports };
 }
 
+/** Internal opt-in available only to preparation of a measured deposit certificate. */
+export const measuredDepositCertificate = Symbol("measuredDepositCertificate");
+
 export type StagedTransferInput = Readonly<{
   client: RingProvingClient;
   ringProgramId: Address;
@@ -370,6 +373,7 @@ export type StagedTransferInput = Readonly<{
   /** Every owner reads the private lists under it on a ring that commits its tag. */
   ringSalt?: Bytes32;
   transaction?: RingTransactionFrame;
+  [measuredDepositCertificate]?: true;
   approve?: (coSigners: readonly Address[], proofInputs: SppProofInputs) => Promise<void>;
 }>;
 
@@ -379,6 +383,7 @@ export function proveStagedTransfer(
   context?: RequestContext,
 ): Promise<ProvenRingTransfer> {
   return assembleStagedTransfer(input, context, async (assembled) => {
+    if (input[measuredDepositCertificate] === true) checkMeasuredDeposit(assembled);
     await input.approve?.(assembled.coSigners, assembled.proofInputs);
     return proveAssembled(input, assembled, context);
   });
@@ -837,18 +842,21 @@ async function assembleStagedTransfer<T>(
       )
     )
       throw new RingError("RING_EXTERNAL_DATA_MISMATCH");
-    const inline = await ringTransactInstruction(ringProgramId, accounts, preview);
-    const computeUnitLimit = ringComputeUnitLimit(transactTag(ringRail));
-    checkTransferFits(shape, {
-      ...input.transaction,
-      feePayer: proofInputs.payer,
-      instructions: [inline],
-      computeUnitLimit,
-    });
-    TransactionFit.of(inline, fitSigners(proofInputs.payer, input.transaction), {
-      ...fitBudget(input.transaction),
-      computeUnitLimit,
-    });
+    // The measured proof signs a certificate; its outer settlement is sized by its caller.
+    if (input[measuredDepositCertificate] !== true) {
+      const inline = await ringTransactInstruction(ringProgramId, accounts, preview);
+      const computeUnitLimit = ringComputeUnitLimit(transactTag(ringRail));
+      checkTransferFits(shape, {
+        ...input.transaction,
+        feePayer: proofInputs.payer,
+        instructions: [inline],
+        computeUnitLimit,
+      });
+      TransactionFit.of(inline, fitSigners(proofInputs.payer, input.transaction), {
+        ...fitBudget(input.transaction),
+        computeUnitLimit,
+      });
+    }
     return await use(
       Object.freeze({
         sealed,
@@ -874,6 +882,27 @@ async function assembleStagedTransfer<T>(
   }
 }
 
+function checkMeasuredDeposit({ preview, proofInputs }: AssembledTransfer): void {
+  if (
+    preview.rail !== "anonymous" ||
+    !preview.publicOwners ||
+    !preview.noSpend ||
+    preview.policy !== undefined ||
+    preview.inProofOwner !== undefined ||
+    preview.entry ||
+    preview.vouched ||
+    preview.approval !== 0 ||
+    Object.keys(preview.extensions).length !== 0 ||
+    proofInputs.inputUtxos.some((slot) => !slot.isDummy()) ||
+    preview.interfaceTransfers.length !== 1 ||
+    preview.interfaceTransfers[0]?.amount !== 1n ||
+    !proofInputs.externalData.interfaceTransfers[0]?.isDeposit
+  )
+    throw new RingError("RING_BUILD_DEPOSIT", {
+      details: { reason: "a measured deposit certificate requires an amount-one no-spend frame" },
+    });
+}
+
 async function proveAssembled(
   input: StagedTransferInput,
   assembled: AssembledTransfer,
@@ -882,6 +911,7 @@ async function proveAssembled(
   const { client, ringProgramId, config, staged } = input;
   const { rail, spend } = staged;
   const { proofInputs, policy, coSigners, privateTxHash, ringId, preview, inputs } = assembled;
+  const certificate = input[measuredDepositCertificate] === true;
   const request = transferProofRequest({
     rail,
     ringRail: spend.rail,
@@ -907,24 +937,28 @@ async function proveAssembled(
     signers: assembled.signers,
     ...defined({ approval: assembled.approval }),
   });
-  let proofs: readonly [ProvenRingTransact | ProvenAnonymousRingTransact, Uint8Array];
+  let data: RingTransactData;
   try {
-    // Each request runs in its own async call, a synchronous throw never strands the other proof.
-    proofs = await Promise.all([
-      (async () => spend.prove(proofInputs, context))(),
-      (async () => client.proveRing(request, context))(),
-    ]);
+    if (certificate) {
+      // The stock Ring proof is bound to the synthetic frame; SPP proves the independent reservation.
+      data = Object.freeze({ ...preview, proof: await client.proveRing(request, context) });
+    } else {
+      // Each request runs in its own async call, a synchronous throw never strands the other proof.
+      const [spp, proof] = await Promise.all([
+        (async () => spend.prove(proofInputs, context))(),
+        (async () => client.proveRing(request, context))(),
+      ]);
+      data = provenData({
+        preview,
+        spp: spp.data,
+        privateTxHash,
+        publishedInputs: inputs.length,
+        proof,
+      });
+    }
   } finally {
     wipeAuditRequest(request);
   }
-  const [spp, proof] = proofs;
-  const data = provenData({
-    preview,
-    spp: spp.data,
-    privateTxHash,
-    publishedInputs: inputs.length,
-    proof,
-  });
   return new ProvenRingTransfer({
     ringProgramId,
     data,

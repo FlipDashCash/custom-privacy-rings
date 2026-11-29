@@ -1,3 +1,4 @@
+import type { OpenedRingNote } from "../../crypto/derivation/blinding.js";
 import { getBase58Encoder, type ReadonlyUint8Array } from "@solana/kit";
 import { bytesKey, equalBytes, treeAddress, ZERO_NULLIFIER_PK } from "@heliuslabs/spr/internal";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
@@ -175,6 +176,26 @@ export class NoteLedger {
 
   get observedSlot(): bigint {
     return this.#observedSlot;
+  }
+
+  keepMeasuredOutput(
+    tx: IndexedShieldedTransaction,
+    slot: OutputSlot,
+    opened: OpenedRingNote,
+    viewingPublicKey: X25519PublicKey,
+  ): void {
+    const { registered, utxoHash: _hash, ...note } = opened;
+    if (!registered) this.unknownMint(note.utxo.asset);
+    this.keep(
+      {
+        ...note,
+        pending: !registered,
+        outputContext: walletContext(slot),
+        order: publication(tx, 0),
+      },
+      viewingPublicKey,
+      { kind: "fullScan" },
+    );
   }
 
   keep(note: Found, viewingPublicKey: X25519PublicKey, stream: AnonymousStream): void {

@@ -61,8 +61,14 @@ describe("ring interface pins", () => {
     const tags = new Map(Object.entries(RingInstructionTag));
     const spp = new Map<string, number>(Object.entries(InstructionTag));
     const budgets = new Map(
-      [...budgetSource.matchAll(/^ {8}InstructionTag::([A-Za-z0-9]+) => ([\w *+]+),$/gmu)].map(
-        ([, variant = "", budget = ""]) => [variant, budget] as const,
+      [
+        ...budgetSource.matchAll(
+          /^ {8}(InstructionTag::[A-Za-z0-9]+(?: \| InstructionTag::[A-Za-z0-9]+)*) => ([\w *+]+),$/gmu,
+        ),
+      ].flatMap(([, variants = "", budget = ""]) =>
+        [...variants.matchAll(/InstructionTag::([A-Za-z0-9]+)/gu)].map(
+          ([, variant = ""]) => [variant, budget] as const,
+        ),
       ),
     );
     const rows = [...source.matchAll(/^ {4}([A-Za-z0-9]+) = [A-Z0-9_]+: ([\w:]+),$/gmu)].map(

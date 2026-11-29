@@ -54,6 +54,7 @@ import { saltsByOwner } from "../../proof/policy-proof.js";
 import { type RingListSalt } from "../../protocol/membership/policy.js";
 import { anonymousPartyIdentities } from "../../protocol/membership/parties.js";
 import {
+  measuredDepositCertificate,
   type ProvenRingTransfer,
   type RingProvingClient,
   type RingTransactionFrame,
@@ -97,6 +98,7 @@ export interface ReadCache {
 /** @internal */
 export interface RingTransferApproval {
   readonly transaction: RingTransactionFrame;
+  readonly [measuredDepositCertificate]?: true;
   /** Runs once the transfer fits its transaction, before any proof. */
   approve(
     transfer: Readonly<{

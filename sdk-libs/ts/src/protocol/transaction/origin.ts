@@ -12,6 +12,9 @@ import {
   treeAddress,
   equalBytes,
   encodeMergeOutputData,
+  decodeRingDepositInstructionData,
+  ringAuthAddress,
+  type RingDepositOutput,
 } from "@heliuslabs/spr/internal";
 import {
   MAX_CACHE_WRITES,
@@ -46,11 +49,16 @@ import { RingTransactData, landedRingRail, type RingRail } from "./transact.js";
 import { readInterfaceTransfer, readMergeData, writeInterfaceTransfer } from "../codec/codecs.js";
 import { cacheAccountCount as cacheAccounts, settlementAccountCount } from "./transfer-layout.js";
 import { defined } from "../defined.js";
+import {
+  checkMeasuredInvocation,
+  measuredDepositOutput,
+  measuredDescriptor,
+} from "./measured-deposit.js";
 
 const base58Encoder = getBase58Encoder();
 
 /** Mirrors Rust `ConfirmedEventKind`, the confirmed instruction selects it, never indexer metadata. */
-export type ConfirmedEventKind = "transfer" | "merge";
+export type ConfirmedEventKind = "transfer" | "merge" | "measuredDeposit";
 
 /** Rust `RingOrigin` after `bind_transaction`, the indexed event bound to its confirmed instruction. */
 export type ConfirmedRingTransaction =
@@ -73,6 +81,11 @@ export type ConfirmedRingTransaction =
       transaction: IndexedShieldedTransaction;
       /** The record whose proof the direct ring caller verified. */
       sealedRecord: Pick<SealedMergeRecord, "ephemeralPublicKey" | "envelope" | "record">;
+    }>
+  | Readonly<{
+      kind: "measuredDeposit";
+      transaction: IndexedShieldedTransaction;
+      deposit: RingDepositOutput;
     }>;
 
 export type VerifyFinalizedTransfer = (
@@ -83,7 +96,7 @@ export type VerifyFinalizedTransfer = (
 
 /** Mirrors Rust `TransactionOrigin`, an unknown signature is an error, never absent. */
 export interface TransactionOrigin {
-  /** Binds indexed data to the exact confirmed transfer or merge. Other-ring events return undefined. */
+  /** Binds indexed data to its exact confirmed Ring instruction. Other-ring events return undefined. */
   confirmedTransaction(
     transaction: IndexedShieldedTransaction,
     ring: Address,
@@ -412,7 +425,7 @@ export function senderOf(
 /** Mirrors the Rust `TransactionOrigin` impl for `SolanaRpc`, one read per signature. */
 export class RpcTransactionOrigin implements TransactionOrigin {
   readonly #rpc: SolanaRpc;
-  readonly #transactions = new Map<Signature, Promise<unknown>>();
+  readonly #transactions = new Map<string, Promise<unknown>>();
   static readonly #MAX_TRANSACTIONS = 4096;
 
   readonly #commitment: "confirmed" | "finalized";
@@ -426,7 +439,8 @@ export class RpcTransactionOrigin implements TransactionOrigin {
     const origin = new RpcTransactionOrigin(rpc, "finalized");
     return async (transaction, ring, context) => {
       const event = await origin.confirmedTransaction(transaction, ring, context);
-      if (event?.kind !== "transfer") throw invalid("finalizedTransfer");
+      if (event?.kind !== "transfer" && event?.kind !== "measuredDeposit")
+        throw invalid("finalizedTransfer");
     };
   }
 
@@ -435,34 +449,44 @@ export class RpcTransactionOrigin implements TransactionOrigin {
     ring: Address,
     context?: RequestContext,
   ): Promise<ConfirmedRingTransaction | undefined> {
-    const confirmed = await this.#transaction(transaction.txSignature, context);
+    const commitment = transaction.proofless ? "finalized" : this.#commitment;
+    const confirmed = await this.#transaction(transaction.txSignature, commitment, context);
     return bindConfirmedTransaction(confirmed, transaction, ring);
   }
 
-  #transaction(signature: Signature, context?: RequestContext): Promise<unknown> {
+  #transaction(
+    signature: Signature,
+    commitment: "confirmed" | "finalized",
+    context?: RequestContext,
+  ): Promise<unknown> {
     // A caller's cancellation or timeout must not govern another caller's read.
     if (context?.signal !== undefined || context?.timeoutMs !== undefined)
-      return this.#fetch(signature, context);
-    const known = this.#transactions.get(signature);
+      return this.#fetch(signature, commitment, context);
+    const key = `${commitment}:${signature}`;
+    const known = this.#transactions.get(key);
     if (known !== undefined) return known;
-    const pending = this.#fetch(signature, context).catch((error: unknown) => {
-      if (this.#transactions.get(signature) === pending) this.#transactions.delete(signature);
+    const pending = this.#fetch(signature, commitment, context).catch((error: unknown) => {
+      if (this.#transactions.get(key) === pending) this.#transactions.delete(key);
       throw error;
     });
     if (this.#transactions.size >= RpcTransactionOrigin.#MAX_TRANSACTIONS) {
       const oldest = this.#transactions.keys().next().value;
       if (oldest !== undefined) this.#transactions.delete(oldest);
     }
-    this.#transactions.set(signature, pending);
+    this.#transactions.set(key, pending);
     return pending;
   }
 
-  async #fetch(signature: Signature, context?: RequestContext): Promise<unknown> {
+  async #fetch(
+    signature: Signature,
+    commitment: "confirmed" | "finalized",
+    context?: RequestContext,
+  ): Promise<unknown> {
     let transaction: unknown;
     try {
       transaction = await runKitRpc("getTransaction", context, (abortSignal) =>
         this.#rpc
-          .getTransaction(signature, { ...ORIGIN_TRANSACTION_CONFIG, commitment: this.#commitment })
+          .getTransaction(signature, { ...ORIGIN_TRANSACTION_CONFIG, commitment })
           .send({ abortSignal }),
       );
     } catch (cause) {
@@ -498,6 +522,7 @@ interface ConfirmedEventData extends Pick<
   readonly firstLeaf: bigint;
   /** The tree each input of a transfer spends from. */
   readonly inputTrees: readonly Address[];
+  readonly measuredDeposit?: RingDepositOutput;
 }
 
 /** The compact transfer and merge events carry the execution-assigned tree positions. */
@@ -562,18 +587,111 @@ function readConfirmedEvent(
   return undefined;
 }
 
+/** Authenticates the only proofless event the custom Ring wallet may open. */
+async function readConfirmedMeasuredDeposit(
+  found: TrustedEvent,
+  indexed: IndexedShieldedTransaction,
+  ring: Address,
+): Promise<ConfirmedEventData | undefined> {
+  if (
+    found.source.data[0] !== InstructionTag.ringDeposit ||
+    found.wrapper?.data[0] !== RingInstructionTag.settleActualOutput
+  )
+    return undefined;
+  const auth = await ringAuthAddress(ring);
+  const accounts = found.source.accounts;
+  const source = decodeRingDepositInstructionData(found.source.data.subarray(1));
+  const [asset] = source.assets;
+  const [deposit] = source.deposits;
+  const mint = asset?.kind === "sol" ? SOL_MINT : accounts[5];
+  if (
+    source.assets.length !== 1 ||
+    source.deposits.length !== 1 ||
+    deposit?.assetIndex !== 0 ||
+    mint === undefined ||
+    accounts[2] !== auth ||
+    accounts[3] !== SHIELDED_POOL_PROGRAM_ID ||
+    accounts.length !== (asset?.kind === "sol" ? 6 : 8) ||
+    indexed.ringConfig !== auth
+  )
+    throw invalid("measuredDeposit.source");
+
+  const event = new Reader(found.event.data.subarray(1));
+  if (
+    event.u8("event.kind") !== 1 ||
+    event.u32("event.inputs") !== 0 ||
+    event.u32("event.outputs") !== 1
+  )
+    throw invalid("measuredDeposit.event");
+  const viewTag = event.bytes(32, "event.viewTag") as Bytes32;
+  const hash = event.bytes(32, "event.hash") as Bytes32;
+  const payload = event.bytes(event.u32("event.payloadLength"), "event.payload");
+  const measuredDeposit = measuredDepositOutput(payload);
+  if (
+    measuredDeposit === undefined ||
+    measuredDeposit.ringProgramId !== ring ||
+    measuredDeposit.asset !== mint ||
+    measuredDeposit.amount !== deposit.amount ||
+    !equalBytes(viewTag, deposit.viewTag) ||
+    !equalBytes(measuredDeposit.ownerUtxoHash, deposit.ownerUtxoHash) ||
+    !equalBytes(measuredDeposit.ringDataHash, deposit.ringDataHash) ||
+    !equalBytes(
+      measuredDeposit.encrypted.txViewingPublicKey,
+      deposit.encrypted.txViewingPublicKey,
+    ) ||
+    !equalBytes(measuredDeposit.encrypted.salt, deposit.encrypted.salt) ||
+    !equalBytes(measuredDeposit.encrypted.ciphertext, deposit.encrypted.ciphertext)
+  )
+    throw invalid("measuredDeposit.event");
+  if (
+    event.u32("event.messages") !== 0 ||
+    event.bytes(49, "event.transferContext").some((byte) => byte !== 0)
+  )
+    throw invalid("measuredDeposit.context");
+  const firstLeaf = event.u64("event.firstLeaf");
+  const outputTree = encodeBase58(event.bytes(32, "event.outputTree"));
+  if (
+    accounts[0] !== outputTree ||
+    event.u32("event.settlementLegs") !== 1 ||
+    !event.bool("event.isDeposit") ||
+    event.u64("event.amount") !== measuredDeposit.amount
+  )
+    throw invalid("measuredDeposit.settlement");
+  const eventMint = event.option("event.mint", (reader) => encodeBase58(reader.bytes(32, "mint")));
+  event.done();
+  const { output } = measuredDescriptor(measuredDeposit);
+  if (
+    eventMint !== (asset?.kind === "sol" ? undefined : mint) ||
+    !equalBytes(output.ownerTag, viewTag)
+  )
+    throw invalid("measuredDeposit.settlement");
+  checkMeasuredInvocation(found.wrapper.data, measuredDeposit);
+  return {
+    kind: "measuredDeposit",
+    measuredDeposit,
+    outputTree,
+    firstLeaf,
+    inputTrees: [],
+    nullifiers: [],
+    messages: [],
+    outputs: [{ viewTag, hash, payload }],
+  };
+}
+
 /** Reconstructs the exact indexed view from its successful SPP source and self-CPI event. */
-function bindConfirmedTransaction(
+async function bindConfirmedTransaction(
   confirmed: unknown,
   indexed: IndexedShieldedTransaction,
   ring: Address,
-): ConfirmedRingTransaction | undefined {
+): Promise<ConfirmedRingTransaction | undefined> {
   if (indexed.eventIndex === undefined) throw invalid("eventIndex");
   const groups = confirmedInstructionGroups(confirmed);
   const found = ringEventIn(groups, indexed.eventIndex, ring);
   if (found === undefined) return undefined;
   try {
-    const data = readConfirmedEvent(found.source, found.event);
+    const data =
+      readConfirmedEvent(found.source, found.event) ??
+      (await readConfirmedMeasuredDeposit(found, indexed, ring));
     if (data === undefined) return undefined;
     const { outputTree, firstLeaf } = data;
     const rawSlot = record(confirmed, "transaction")["slot"];
@@ -582,7 +700,7 @@ function bindConfirmedTransaction(
     if (slot < 0n || slot > 0xffff_ffff_ffff_ffffn) throw invalid("slot");
     if (
       indexed.slot !== slot ||
-      indexed.proofless ||
+      indexed.proofless !== (data.kind === "measuredDeposit") ||
       indexed.ringProgramId !== ring ||
       (data.txViewingPk === undefined
         ? indexed.txViewingPublicKey !== undefined
@@ -636,7 +754,8 @@ function bindConfirmedTransaction(
       txSignature: indexed.txSignature,
       eventIndex: indexed.eventIndex,
       ringProgramId: ring,
-      proofless: false,
+      proofless: data.kind === "measuredDeposit",
+      ...(data.kind === "measuredDeposit" ? defined({ ringConfig: indexed.ringConfig }) : {}),
       ...(data.txViewingPk === undefined
         ? {}
         : { txViewingPublicKey: X25519PublicKey.fromBytes(data.txViewingPk) }),
@@ -645,6 +764,9 @@ function bindConfirmedTransaction(
       messages: Object.freeze(data.messages),
       nullifiers: Object.freeze(data.nullifiers),
     });
+    if (data.kind === "measuredDeposit" && data.measuredDeposit !== undefined) {
+      return Object.freeze({ kind: data.kind, transaction, deposit: data.measuredDeposit });
+    }
     if (data.kind === "merge") {
       return Object.freeze({
         kind: data.kind,
@@ -660,7 +782,7 @@ function bindConfirmedTransaction(
     const sppAnonymous = data.anonymous === true;
     const published = { outputs: outputSlots.length, inputs: data.nullifiers.length };
     return Object.freeze({
-      kind: data.kind,
+      kind: "transfer",
       transaction,
       inputTreeIds,
       ...boundFrame(found.wrapper?.data, sppAnonymous, published),

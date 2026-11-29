@@ -141,6 +141,7 @@ export function ringPolicyData(
     roles?: Partial<RingRoles>;
     auditorPublicKey?: Uint8Array;
     mode?: RingMode;
+    measuredDepositEnabled?: boolean;
     coSigner?: RingCoSigner;
     delegate?: Address;
     createdSlot?: bigint;
@@ -155,7 +156,10 @@ export function ringPolicyData(
   const writer = new Writer()
     .u8(RING_POLICY_DISCRIMINATOR, "discriminator")
     .u8(input.bump, "bump")
-    .u8(MODE_BYTES[input.mode ?? "confidential"], "mode")
+    .u8(
+      input.measuredDepositEnabled === true ? 3 : MODE_BYTES[input.mode ?? "confidential"],
+      "mode",
+    )
     .bytes(
       Uint8Array.from([1, 2, 4], (bit) => (((input.coSigner?.scope ?? 0) & bit) === 0 ? 0 : 1)),
       3,

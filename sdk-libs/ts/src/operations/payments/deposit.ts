@@ -82,6 +82,7 @@ import {
   CustomRingTransfer,
   type CustomRingTransferInput,
   type PublicOwnerTransfer,
+  type RingTransferApproval,
 } from "./transfer-rails.js";
 import { checkHiddenParties, payeeOf, paymentTag, type PaymentPayee } from "./anonymous.js";
 import { assetLabel, type RingTransferClient } from "./transfer.js";
@@ -279,9 +280,17 @@ export class PreparedRingDeposit {
   }
 
   /** @internal A second proof is refused, a retry prepares a new frame. */
-  proveTransfer(client: RingDepositClient, context?: RequestContext): Promise<ProvenRingTransfer> {
+  proveTransfer(
+    client: RingDepositClient,
+    context?: RequestContext,
+    approval?: RingTransferApproval,
+  ): Promise<ProvenRingTransfer> {
     const sender = this.#takeSender();
-    return this.#rail.prove(client, context).finally(sender.destroy);
+    const proof =
+      approval === undefined
+        ? this.#rail.prove(client, context)
+        : this.#rail.proveApproved(client, approval, context);
+    return proof.finally(sender.destroy);
   }
 
   destroy(): void {

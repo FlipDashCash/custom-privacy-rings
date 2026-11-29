@@ -64,6 +64,7 @@ Breaking
 
 Added
 
+- Measured deposits settle the runtime SOL or supported SPL balance into a recipient payment request. `syncRingWallet`, independent full history recovery and the authorized auditor open the deposited amount from the verified finalized settlement.
 - `signRegisterEnrollmentRingRequest` signs a ring's registration with the enrollment writer `RingRpc.health` names, `RingRpc.registerEnrollmentRing` sends it under the ring's policy authority so Ring RPC writes the ring's enrollments, and `RingRpcRefusal` names `enrollmentRingsFull` at -32186.
 - `RingRpcRefusal` names `enrollmentInFlight` at -32187, the refusal of a vault enrollment while the ring has a transaction in flight.
 - `RingRpcRefusal` names the rate limit refusals `rateLimitPublicReads` at -32250, `rateLimitSignedReads` at -32251, `rateLimitSignedWrites` at -32252 and `rateLimitSigningKey` at -32253, and `unknownApiKey` at -32254.

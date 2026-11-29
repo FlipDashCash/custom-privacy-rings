@@ -48,6 +48,7 @@ import { transferApprovalOf } from "../../proof/transfer-proof.js";
 import { isDefaultRingNote, spentNotes } from "../../proof/audit-proof.js";
 import { anonymousPartyIdentities } from "../../protocol/membership/parties.js";
 import {
+  measuredDepositCertificate,
   proveStagedTransfer,
   sealRelayedTransfer,
   sealedRelayTerms,
@@ -905,10 +906,13 @@ async function tokenAccountCreates(
 export function approvedStage(
   approval: RingTransferApproval | undefined,
   prepared: PreparedTransfer,
-): Pick<StagedTransferInput, "transaction" | "approve"> {
+): Pick<StagedTransferInput, "transaction" | "approve" | typeof measuredDepositCertificate> {
   if (approval === undefined) return {};
   return {
     transaction: approval.transaction,
+    ...(approval[measuredDepositCertificate] === true
+      ? { [measuredDepositCertificate]: true }
+      : {}),
     approve: (coSigners, proofInputs) => approval.approve({ prepared, proofInputs, coSigners }),
   };
 }

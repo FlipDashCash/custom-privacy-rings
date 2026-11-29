@@ -37,11 +37,17 @@ import {
   type Body,
 } from "./body-read.js";
 import { defined } from "../../protocol/defined.js";
+import {
+  RpcTransactionOrigin,
+  type VerifyFinalizedTransfer,
+} from "../../protocol/transaction/origin.js";
+import { actualOutputCandidate, openFinalizedActualOutput } from "../actual-output-recovery.js";
 
 export class Scan {
   readonly #unopened = new Map<string, Bytes32>();
   readonly #sync: SyncFields;
   readonly #client: AnonymousSyncClient;
+  readonly #verifyTransfer: VerifyFinalizedTransfer | undefined;
   readonly #context: RequestContext | undefined;
   readonly #address: ShieldedAddress;
   readonly #ledger: NoteLedger;
@@ -67,6 +73,11 @@ export class Scan {
   ) {
     this.#sync = sync;
     this.#client = client;
+    this.#verifyTransfer =
+      client.verifyFinalizedTransfer ??
+      (client.solanaRpc === undefined
+        ? undefined
+        : RpcTransactionOrigin.finalizedTransfers(client.solanaRpc));
     this.#context = context;
     this.#address = sync.keys.address();
     this.#ledger = new NoteLedger(sync.keys, sync.held);
@@ -351,12 +362,14 @@ export class Scan {
   }
 
   #diagnostics(rows: readonly IndexedShieldedTransaction[]): void {
-    for (const slot of rows.flatMap((row) => row.outputSlots)) {
-      if (
-        ringBodyOutput(slot.payload) === undefined ||
-        this.#ledger.isFound(slot.outputContext.hash)
-      )
-        continue;
+    const slots = rows.flatMap((row) => {
+      const measured = actualOutputCandidate(row);
+      return measured === undefined
+        ? row.outputSlots.filter((slot) => ringBodyOutput(slot.payload) !== undefined)
+        : [measured.slot];
+    });
+    for (const slot of slots) {
+      if (this.#ledger.isFound(slot.outputContext.hash)) continue;
       this.#unopenedCount++;
       if (this.#unopened.size < RECOVERY_DIAGNOSTIC_SAMPLES)
         this.#unopened.set(bytesToHex(slot.outputContext.hash), slot.outputContext.hash);
@@ -488,6 +501,27 @@ export class Scan {
     viewingPublicKey: X25519PublicKey,
     rows: readonly IndexedShieldedTransaction[],
   ): Promise<void> {
+    for (const row of rows) {
+      const candidate = actualOutputCandidate(row);
+      if (candidate === undefined) continue;
+      const step = this.#workOffset++;
+      if (this.#page !== undefined && step < this.#page.workOffset) continue;
+      if (!this.#ledger.isFound(candidate.slot.outputContext.hash)) {
+        const opened = await openFinalizedActualOutput(
+          candidate,
+          {
+            keys: this.#sync.keys,
+            assets: this.#sync.assets,
+            viewingPublicKeys: [viewingPublicKey],
+            verify: this.#verifyTransfer,
+          },
+          this.#context,
+        );
+        if (opened !== undefined)
+          this.#ledger.keepMeasuredOutput(row, candidate.slot, opened.note, viewingPublicKey);
+      }
+      if (this.#page !== undefined) this.#page.workOffset = step + 1;
+    }
     const reads: BodyReads = this.#sync;
     await this.#read(
       viewingPublicKey,
