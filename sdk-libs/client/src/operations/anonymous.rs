@@ -35,11 +35,12 @@ use crate::{
     delivered::{self, RingDeliveryContext},
     error::RowDisposition,
     exactly_one_each,
+    measured_deposit::MeasuredDeposit,
     merge_audit::RingMergeBody,
     origin::TransactionOrigin,
     tags::IndexerReads,
     viewing_history::{ViewingHistory, ViewingKeyEntry},
-    AnonymousError, AuditError,
+    AnonymousError, AuditError, MeasuredDepositOrigin,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +244,7 @@ pub struct AnonymousSync<'a, K: ?Sized> {
     recipients: &'a [ShieldedAddress],
     sender_fast_path: bool,
     sender_audit: Option<&'a dyn SenderAuditFrames>,
+    measured_origin: Option<&'a dyn MeasuredDepositOrigin>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -263,6 +265,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
             recipients: &[],
             sender_fast_path: false,
             sender_audit: None,
+            measured_origin: None,
         }
     }
 
@@ -286,6 +289,12 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
     /// Without it a scan records no sent payment, change still opens.
     pub fn with_sender_audit(mut self, frames: &'a dyn SenderAuditFrames) -> Self {
         self.sender_audit = Some(frames);
+        self
+    }
+
+    /// Bind measured deposits to the exact successful finalized Solana transaction.
+    pub fn with_measured_origin(mut self, origin: &'a dyn MeasuredDepositOrigin) -> Self {
+        self.measured_origin = Some(origin);
         self
     }
 
@@ -838,6 +847,34 @@ impl<I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan<'_, '_, '_,
             amount: plain.record.amount,
             check,
         })
+    }
+
+    async fn open_measured(
+        &mut self,
+        deposit: &MeasuredDeposit<'_>,
+        row: &ShieldedTransaction,
+        entry: usize,
+        stream: AnonymousStream,
+    ) -> Result<(), AnonymousError> {
+        if self.is_found(deposit.commitment()) {
+            return Ok(());
+        }
+        let key = self.history.entries()[entry].viewing_pubkey();
+        let opened = deposit
+            .open_for_wallet(
+                self.sync.keys,
+                &self.address,
+                self.sync.assets,
+                key,
+                stream == AnonymousStream::TagHint,
+                self.sync.measured_origin,
+            )
+            .await?;
+        match opened {
+            Some(OpenedBody::Note(note)) => self.accept(entry, row, stream, 0, note),
+            Some(OpenedBody::UnknownMint(note)) => self.hold_back(row, 0, note),
+            None => Ok(()),
+        }
     }
 
     fn output_at<'b>(

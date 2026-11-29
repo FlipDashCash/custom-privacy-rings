@@ -21,10 +21,11 @@ use crate::{
     delivered::RingNoteCodec,
     exposed_notes::{verify_ring_owned, RingOwnedUtxos},
     history::HistoryPosition,
+    measured_deposit::MeasuredDeposit,
     merge_audit::RingMergeBody,
     tags::IndexerReads,
     viewing_history::ViewingHistory,
-    AnonymousError,
+    AnonymousError, MeasuredDepositOrigin,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub struct RingConfidentialScan<'a, K: ?Sized> {
     keys: &'a K,
     assets: &'a RingAssets,
     config: Option<IndexerRpcConfig>,
+    measured_origin: Option<&'a dyn MeasuredDepositOrigin>,
 }
 
 /// Every commitment rebuilt under the owner.
@@ -73,11 +75,18 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             keys,
             assets,
             config: None,
+            measured_origin: None,
         }
     }
 
     pub fn with_indexer_config(mut self, config: IndexerRpcConfig) -> Self {
         self.config = Some(config);
+        self
+    }
+
+    /// Bind measured deposits to the exact successful finalized Solana transaction.
+    pub fn with_measured_origin(mut self, origin: &'a dyn MeasuredDepositOrigin) -> Self {
+        self.measured_origin = Some(origin);
         self
     }
 
@@ -133,6 +142,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
                 .collect(),
             ..Found::default()
         };
+        self.open_measured_rows(&rows, wallet, &mut found).await?;
         // 3. A spend without change publishes no tag of the wallet, only a nullifier read finds it.
         self.read_spends(&mut reads, wallet, &mut found).await?;
         // 4. The commit keeps the wallet's own spent nullifiers, a foreign input of a read row stays out.
@@ -319,6 +329,63 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         })
     }
 
+    async fn open_measured_rows(
+        &self,
+        rows: &[ShieldedTransaction],
+        wallet: &AnonymousWallet,
+        found: &mut Found,
+    ) -> Result<(), AnonymousError> {
+        let keys = self.keys.viewing_public_keys();
+        let address = self.keys.address()?;
+        let mut notes = Vec::new();
+        let mut pending = Vec::new();
+        let mut seen: HashSet<_> = wallet
+            .notes()
+            .iter()
+            .map(|note| note.utxo_hash)
+            .chain(wallet.pending_notes().iter().map(PendingNote::utxo_hash))
+            .collect();
+        for row in rows {
+            let Some(deposit) = MeasuredDeposit::of(row)
+                .map_err(|error| AnonymousError::MeasuredDeposit(Box::new(error)))?
+            else {
+                continue;
+            };
+            if seen.contains(deposit.commitment()) {
+                continue;
+            }
+            for &key in &keys {
+                let opened = deposit
+                    .open_for_wallet(
+                        self.keys,
+                        &address,
+                        self.assets,
+                        key,
+                        false,
+                        self.measured_origin,
+                    )
+                    .await?;
+                match opened {
+                    Some(zolana_ring_transaction::OpenedBody::Note(note)) => {
+                        notes.push(crate::anonymous::published_note(row, 0, note)?);
+                    }
+                    Some(zolana_ring_transaction::OpenedBody::UnknownMint(note)) => {
+                        found.unknown_mints.insert(note.utxo.asset.asset);
+                        pending.push(crate::anonymous::published_note(row, 0, note)?);
+                    }
+                    None => continue,
+                }
+                seen.insert(*deposit.commitment());
+                break;
+            }
+        }
+        crate::delivered::assign_nullifiers(self.keys, &mut notes)?;
+        crate::delivered::assign_nullifiers(self.keys, &mut pending)?;
+        found.notes.extend(notes);
+        found.pending.extend(pending);
+        Ok(())
+    }
+
     /// A wrong tag hides nothing here, every held key tries every site of `ring`.
     pub async fn full_scan<I: AsyncRpc + ?Sized>(
         &self,
@@ -329,6 +396,10 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         let sync = AnonymousSync::new(self.keys, self.assets);
         let sync = match self.config {
             Some(config) => sync.with_indexer_config(config),
+            None => sync,
+        };
+        let sync = match self.measured_origin {
+            Some(origin) => sync.with_measured_origin(origin),
             None => sync,
         };
         let scan = sync.full_scan(indexer, &history, ring).await?;

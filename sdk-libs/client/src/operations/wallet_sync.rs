@@ -17,7 +17,7 @@ use crate::{
     anonymous_wallet::{AnonymousWallet, PendingNote},
     confidential::RingConfidentialScan,
     exposed_notes::verify_ring_owned,
-    AnonymousError,
+    AnonymousError, MeasuredDepositOrigin,
 };
 
 /// Zero-key notes stay apart, no automatic path selects them.
@@ -43,6 +43,7 @@ pub struct RingWalletSync<'a, K: ?Sized> {
     config: IndexerRpcConfig,
     chain_assets: Option<&'a ChainAssets<'a>>,
     sender_audit: Option<&'a dyn SenderAuditFrames>,
+    measured_origin: Option<&'a dyn MeasuredDepositOrigin>,
 }
 
 type ChainAssets<'a> = dyn Fn() -> Result<RingAssets, ClientError> + Sync + 'a;
@@ -67,6 +68,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingWalletSync<'a, K> {
             config: IndexerRpcConfig::default(),
             chain_assets: None,
             sender_audit: None,
+            measured_origin: None,
         }
     }
 
@@ -84,6 +86,12 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingWalletSync<'a, K> {
     /// Without it a sync records no sent payment, change still opens.
     pub fn with_sender_audit(mut self, frames: &'a dyn SenderAuditFrames) -> Self {
         self.sender_audit = Some(frames);
+        self
+    }
+
+    /// Bind measured deposits to the exact successful finalized Solana transaction.
+    pub fn with_measured_origin(mut self, origin: &'a dyn MeasuredDepositOrigin) -> Self {
+        self.measured_origin = Some(origin);
         self
     }
 
@@ -189,10 +197,12 @@ impl<K: ShieldedKeys + RingKeys + ?Sized, I: BlockingRpc> Syncing<'_, '_, K, I> 
         let keys = self.sync.keys;
         let unknown_mints = match rail {
             Rail::Confidential(transactions) => {
-                let scan = RingConfidentialScan::new(keys, assets)
-                    .with_indexer_config(self.sync.config)
-                    .sync(self.indexer, self.wallet, transactions)
-                    .await?;
+                let mut scan =
+                    RingConfidentialScan::new(keys, assets).with_indexer_config(self.sync.config);
+                if let Some(origin) = self.sync.measured_origin {
+                    scan = scan.with_measured_origin(origin);
+                }
+                let scan = scan.sync(self.indexer, self.wallet, transactions).await?;
                 let unknown_mints = scan.decrypted().unknown_mints.clone();
                 self.wallet.absorb(scan)?;
                 unknown_mints
@@ -202,6 +212,9 @@ impl<K: ShieldedKeys + RingKeys + ?Sized, I: BlockingRpc> Syncing<'_, '_, K, I> 
                     AnonymousSync::new(keys, assets).with_indexer_config(self.sync.config);
                 if let Some(frames) = self.sync.sender_audit {
                     sync = sync.with_sender_audit(frames);
+                }
+                if let Some(origin) = self.sync.measured_origin {
+                    sync = sync.with_measured_origin(origin);
                 }
                 let scan = sync.fetch_wallet(self.indexer, self.wallet).await?;
                 let unknown_mints = scan.decrypted().unknown_mints.clone();

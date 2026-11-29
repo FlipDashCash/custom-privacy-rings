@@ -294,6 +294,8 @@ pub enum AnonymousError {
     RecipientKeyNotContributory,
     #[error("the sender's auditor stream is unavailable")]
     SenderAudit(#[source] Box<AuditError>),
+    #[error("measured deposit recovery failed")]
+    MeasuredDeposit(#[source] Box<AuditError>),
 }
 
 #[cfg(test)]

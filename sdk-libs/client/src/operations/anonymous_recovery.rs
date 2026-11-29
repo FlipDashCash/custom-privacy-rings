@@ -520,7 +520,19 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
                         return Err(AnonymousError::RecoveryScopeChanged);
                     }
                     let slice = std::slice::from_ref(row);
+                    let measured = MeasuredDeposit::of(row)
+                        .map_err(|error| AnonymousError::MeasuredDeposit(Box::new(error)))?;
+                    let stream = if session.scope.full_scan.is_some() {
+                        AnonymousStream::FullScan
+                    } else {
+                        AnonymousStream::TagHint
+                    };
                     for (entry_offset, &entry) in entries.iter().enumerate().skip(offset.entry) {
+                        if let Some(deposit) = &measured {
+                            self.open_measured(deposit, row, entry, stream).await?;
+                            offset.entry = entry_offset + 1;
+                            continue;
+                        }
                         let key = self.history.entries()[entry].viewing_pubkey();
                         let candidates = if session.scope.full_scan.is_some() {
                             let bodies = sites_of(row)
@@ -553,7 +565,7 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
                         self.open_ring_merges(vec![row.clone()])?;
                         for slot in &row.output_slots {
                             let hash = slot.output_context.hash;
-                            if ring_body_output(&slot.payload).is_some()
+                            if (measured.is_some() || ring_body_output(&slot.payload).is_some())
                                 && !self.found_hashes.contains(&hash)
                             {
                                 session.diagnostics.unopened_count =

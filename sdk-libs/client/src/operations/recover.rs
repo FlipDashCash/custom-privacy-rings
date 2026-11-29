@@ -20,11 +20,10 @@ use zolana_ring_transaction::RingAssets;
 
 use crate::{
     confirmed_merge,
-    decrypt::TransactionAudit,
     history::HistoryCursor,
     merge_audit::RingMergeBody,
     origin::{ConfirmedEventKind, RingOrigin, TransactionOrigin},
-    scan::{RingHistory, SkippedRow, RING_HISTORY_MAX_PAGES, RING_HISTORY_PAGE_SIZE},
+    scan::{open_audit, RingHistory, SkippedRow, RING_HISTORY_MAX_PAGES, RING_HISTORY_PAGE_SIZE},
     types::{AuditedUtxo, KnownUtxo, OutputOpening, OutputPayloadErrorKind, UtxoOwner},
     AuditError, MergeLedger,
 };
@@ -344,7 +343,11 @@ impl<'a> MemberRecovery<'a> {
             // 1. One page at a time, the cursor names the last row read and the next call starts after it.
             let page = RingHistory {
                 ring: ring_program_id,
-                kinds: &[ConfirmedEventKind::Merge, ConfirmedEventKind::Transfer],
+                kinds: &[
+                    ConfirmedEventKind::Merge,
+                    ConfirmedEventKind::Transfer,
+                    ConfirmedEventKind::MeasuredDeposit,
+                ],
                 cursor,
                 page_size,
                 max_pages: NonZeroUsize::MIN,
@@ -405,7 +408,7 @@ impl<'a> MemberRecovery<'a> {
         }
         // 2. Outputs before spends, the batch's merges and inputs need the notes they consume.
         for row in rows {
-            if row.1.requires_audit() {
+            if row.1.requires_audit() || row.1.event.kind() == ConfirmedEventKind::MeasuredDeposit {
                 self.audited_utxos(row, assets, found)?;
             }
         }
@@ -458,8 +461,12 @@ impl<'a> MemberRecovery<'a> {
         assets: &RingAssets,
         found: &mut Found,
     ) -> Result<(), AuditError> {
-        let frame = origin.audit_frame(self.recovery.mode)?;
-        let audited = TransactionAudit::new(transaction, frame).run(self.recovery.auditor)?;
+        let audited = open_audit(
+            transaction,
+            origin,
+            self.recovery.mode,
+            self.recovery.auditor,
+        )?;
         found.spends.push(FrameSpends {
             real_inputs: audited.real_inputs,
             nullifiers: audited.nullifiers.clone(),

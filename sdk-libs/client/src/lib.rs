@@ -23,6 +23,8 @@ pub mod history;
 mod indexer;
 #[path = "state/known_utxo_index.rs"]
 mod known;
+#[path = "operations/measured_deposit.rs"]
+mod measured_deposit;
 #[path = "operations/merge_audit.rs"]
 mod merge_audit;
 #[path = "state/merge_ledger.rs"]
@@ -66,7 +68,10 @@ pub use crate::anonymous_wallet::{
 };
 pub use crate::delivered::RingNoteCodec;
 #[cfg(feature = "solana-rpc")]
-pub use crate::origin::{confirmed_origin, ConfirmedRingOrigins, ORIGIN_TRANSACTION_CONFIG};
+pub use crate::origin::{
+    confirmed_origin, ConfirmedRingOrigins, FINALIZED_ORIGIN_TRANSACTION_CONFIG,
+    ORIGIN_TRANSACTION_CONFIG,
+};
 pub use crate::tags::{HistoryRows, IndexerReads, TagWindow, TAGS_PER_REQUEST};
 pub use crate::viewing_history::{
     AdvancedTag, StreamCounter, ViewingHistory, ViewingKeyEntry, PENDING_RETENTION,
@@ -88,6 +93,7 @@ pub use crate::{
     },
     indexer::{AsyncRingIndexer, RingIndexer, RingIndexerError},
     known::KnownUtxoIndex,
+    measured_deposit::{open_measured_deposit_for_auditor, MeasuredDepositOrigin},
     merge_audit::{confirmed_merge, MergeAudit, MergeAuditPage},
     merge_ledger::{AuditedMergeOutput, ConfirmedMerge, MergeId, MergeLedger, MergeRecordOutput},
     origin::{

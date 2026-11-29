@@ -14,15 +14,17 @@ use spr_interface::{
 };
 use spr_transaction::{ShieldedTransaction, SOL_MINT};
 
-use crate::AuditError;
+use crate::{measured_deposit, AuditError};
 use custom_ring_interface::{
-    tag as ring_tag, transact_flag, AuditStreamLayout, CheckedAuthorization, CustomRingError,
-    CustomRingMergeIxDataRef, InstructionTag, ParsedTransact, RingMode, RingRail, RingTransactData,
+    actual_output::ACTUAL_OUTPUT_FORMAT, tag as ring_tag, transact_flag, AuditStreamLayout,
+    CheckedAuthorization, CustomRingError, CustomRingMergeIxDataRef, InstructionTag,
+    ParsedTransact, RingMode, RingRail, RingTransactData,
 };
 
 /// What a confirmed transaction says about its ring, its signers and the value it settled out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RingOrigin {
+    /// The ring invoked SPP to settle this event under its Ring domain.
     pub ring_invoked: bool,
     /// Contents reconstructed from the exact confirmed SPP instruction and its self-CPI event.
     pub event: ConfirmedEvent,
@@ -50,6 +52,7 @@ pub struct ConfirmedMergeDisclosure {
 pub enum ConfirmedEventKind {
     Transfer,
     Merge,
+    MeasuredDeposit,
 }
 
 /// Canonical event contents from a trusted confirmed transaction provider.
@@ -59,6 +62,8 @@ pub struct ConfirmedEvent {
     event: GeneralEvent,
     /// Set when the origin came from a full confirmed RPC response.
     slot: Option<u64>,
+    /// The signature and event ordinal that were actually fetched at finalized commitment.
+    finalized: Option<(Signature, u16)>,
 }
 
 impl ConfirmedEvent {
@@ -68,6 +73,7 @@ impl ConfirmedEvent {
             kind,
             event,
             slot: None,
+            finalized: None,
         }
     }
 
@@ -78,19 +84,35 @@ impl ConfirmedEvent {
     /// Bind the slot reported by the trusted confirmed transaction provider.
     pub fn with_slot(mut self, slot: u64) -> Self {
         self.slot = Some(slot);
+        self.finalized = None;
+        self
+    }
+
+    #[cfg(feature = "solana-rpc")]
+    fn finalized_at(mut self, signature: Signature, event_index: u16) -> Self {
+        self.finalized = Some((signature, event_index));
         self
     }
 
     /// Authenticate every field used for audit and recovery before interpreting ciphertexts.
-    fn bind(&self, transaction: &mut ShieldedTransaction) -> Result<(), AuditError> {
+    fn bind(&self, transaction: &ShieldedTransaction) -> Result<(), AuditError> {
         let event = &self.event;
         let viewing_key = transaction
             .tx_viewing_pk
             .as_ref()
             .map(|key| *key.as_bytes())
             .unwrap_or([0; 33]);
+        let measured = self.kind == ConfirmedEventKind::MeasuredDeposit;
+        if measured
+            && (self.slot.is_none()
+                || !self.finalized.is_some_and(|(signature, index)| {
+                    transaction.tx_signature == signature && transaction.event_index == Some(index)
+                }))
+        {
+            return Err(AuditError::ConfirmedEventMismatch);
+        }
         if self.slot.is_some_and(|slot| transaction.slot != slot)
-            || transaction.proofless
+            || transaction.proofless != measured
             || viewing_key != event.tx_viewing_pk
             || transaction.salt.unwrap_or_default() != event.salt
             || transaction.messages != event.messages
@@ -115,10 +137,6 @@ impl ConfirmedEvent {
                 })
         {
             return Err(AuditError::ConfirmedEventMismatch);
-        }
-        // Photon may omit an all-zero salt, the confirmed transfer binds it.
-        if self.kind == ConfirmedEventKind::Transfer {
-            transaction.salt = Some(event.salt);
         }
         Ok(())
     }
@@ -175,10 +193,27 @@ impl RingOrigin {
         transaction: &mut ShieldedTransaction,
         ring: Address,
     ) -> Result<(), AuditError> {
+        self.bind_indexed(transaction, ring)?;
+        // Photon may omit an all-zero salt, the confirmed transfer binds it.
+        if self.event.kind == ConfirmedEventKind::Transfer {
+            transaction.salt = Some(self.event.event.salt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_indexed(
+        &self,
+        transaction: &ShieldedTransaction,
+        ring: Address,
+    ) -> Result<(), AuditError> {
         if !self.ring_invoked || transaction.ring_program_id != Some(ring) {
             return Err(AuditError::ConfirmedEventMismatch);
         }
-        self.event.bind(transaction)
+        self.event.bind(transaction)?;
+        if self.event.kind == ConfirmedEventKind::MeasuredDeposit {
+            measured_deposit::check_commitment(transaction, ring)?;
+        }
+        Ok(())
     }
 }
 
@@ -201,6 +236,19 @@ pub trait TransactionOrigin: Sync {
         event_index: u16,
         ring: Address,
     ) -> impl Future<Output = Result<RingOrigin, AuditError>> + Send;
+
+    /// Authenticates the exact event at finalized commitment for a measured deposit.
+    fn finalized_origin(
+        &self,
+        signature: Signature,
+        _event_index: u16,
+        _ring: Address,
+    ) -> impl Future<Output = Result<RingOrigin, AuditError>> + Send {
+        std::future::ready(Err(AuditError::Unavailable {
+            signature,
+            message: "measured recovery requires finalized Solana RPC history".into(),
+        }))
+    }
 }
 
 /// The trusted event at `event_index` must come from a pool instruction `ring` called directly.
@@ -213,15 +261,35 @@ pub fn ring_event_origin_in(
     let (source, emitted) = trusted_event_sources(groups)
         .nth(usize::from(event_index))
         .ok_or(AuditError::InvalidEventIndex(event_index))?;
-    let ring_invoked = ring_instructions
-        .iter()
-        .any(|instruction| core::ptr::eq(*instruction, source));
-    let kind = match source.data[0] {
-        tag::MERGE_TRANSACT | tag::RING_MERGE_TRANSACT => ConfirmedEventKind::Merge,
-        _ => ConfirmedEventKind::Transfer,
+    let source_tag = source.data[0];
+    let measured_caller = match source_tag {
+        tag::TRANSACT | tag::RING_DEPOSIT => direct_caller(groups, source).filter(|caller| {
+            caller.program_id == ring
+                && caller.data.first() == Some(&ring_tag::SETTLE_ACTUAL_OUTPUT)
+        }),
+        _ => None,
     };
+    // The measured handler's default-domain address reservation keeps its global event ordinal.
+    // Only the following Ring deposit uses ring_auth and belongs to Ring note history.
+    let measured_reservation = source_tag == tag::TRANSACT
+        && measured_caller.is_some_and(|caller| caller.data.get(1) == Some(&ACTUAL_OUTPUT_FORMAT));
+    let ring_invoked = !measured_reservation
+        && ring_instructions
+            .iter()
+            .any(|instruction| core::ptr::eq(*instruction, source));
     let event = reconstruct_general_event(source, &emitted.data)
         .map_err(|error| AuditError::InvalidConfirmedEvent(format!("{error:?}")))?;
+    let kind = match source_tag {
+        tag::MERGE_TRANSACT | tag::RING_MERGE_TRANSACT => ConfirmedEventKind::Merge,
+        tag::RING_DEPOSIT => match measured_caller {
+            Some(caller) => {
+                measured_deposit::validate_measured_event(ring, caller, source, emitted, &event)?;
+                ConfirmedEventKind::MeasuredDeposit
+            }
+            _ => ConfirmedEventKind::Transfer,
+        },
+        _ => ConfirmedEventKind::Transfer,
+    };
     let transact = confirmed_transact(groups, source, ring);
     let mut withdrawals = if ring_invoked {
         ring_withdrawals_of(&[source])?
@@ -474,7 +542,10 @@ fn ring_withdrawals_of(
 #[cfg(all(test, feature = "solana-rpc"))]
 use rpc::confirmed_origin_for;
 #[cfg(feature = "solana-rpc")]
-pub use rpc::{confirmed_origin, ConfirmedRingOrigins, ORIGIN_TRANSACTION_CONFIG};
+pub use rpc::{
+    confirmed_origin, ConfirmedRingOrigins, FINALIZED_ORIGIN_TRANSACTION_CONFIG,
+    ORIGIN_TRANSACTION_CONFIG,
+};
 
 #[cfg(feature = "solana-rpc")]
 mod rpc {
@@ -490,7 +561,10 @@ mod rpc {
     };
     use spr_client::{AsyncSolanaRpc, Blocking, ConfirmedInstructionGroups, SolanaRpc};
 
-    use super::{ring_event_origin_in, trusted_event_sources, RingOrigin, TransactionOrigin};
+    use super::{
+        ring_event_origin_in, trusted_event_sources, ConfirmedEventKind, RingOrigin,
+        TransactionOrigin,
+    };
     use crate::AuditError;
 
     pub struct ConfirmedRingOrigins {
@@ -500,7 +574,16 @@ mod rpc {
     }
 
     impl ConfirmedRingOrigins {
-        pub fn read(mut self) -> Result<BTreeMap<u16, RingOrigin>, AuditError> {
+        pub fn read(self) -> Result<BTreeMap<u16, RingOrigin>, AuditError> {
+            self.read_at(false)
+        }
+
+        /// The supplied RPC response must have been fetched at finalized commitment.
+        pub fn read_finalized(self) -> Result<BTreeMap<u16, RingOrigin>, AuditError> {
+            self.read_at(true)
+        }
+
+        fn read_at(mut self, finalized: bool) -> Result<BTreeMap<u16, RingOrigin>, AuditError> {
             validate_signature(self.signature, &self.transaction)?;
             resolve_loaded_addresses(&mut self.transaction)?;
             let signers = signers_of(&self.transaction);
@@ -514,6 +597,9 @@ mod rpc {
                 let mut origin = ring_event_origin_in(&groups.groups, index, self.ring)?;
                 origin.signers.clone_from(&signers);
                 origin.event = origin.event.with_slot(slot);
+                if finalized && origin.event.kind() == ConfirmedEventKind::MeasuredDeposit {
+                    origin.event = origin.event.finalized_at(self.signature, index);
+                }
                 origins.insert(index, origin);
             }
             Ok(origins)
@@ -525,6 +611,11 @@ mod rpc {
         encoding: Some(UiTransactionEncoding::Json),
         commitment: Some(CommitmentConfig::confirmed()),
         max_supported_transaction_version: Some(1),
+    };
+
+    pub const FINALIZED_ORIGIN_TRANSACTION_CONFIG: RpcTransactionConfig = RpcTransactionConfig {
+        commitment: Some(CommitmentConfig::finalized()),
+        ..ORIGIN_TRANSACTION_CONFIG
     };
 
     /// The origin of the event at `event_index` with the transaction's required signers.
@@ -552,6 +643,21 @@ mod rpc {
     ) -> Result<RingOrigin, AuditError> {
         validate_signature(signature, &transaction)?;
         confirmed_origin(transaction, event_index, ring)
+    }
+
+    fn finalized_origin_for(
+        signature: Signature,
+        mut transaction: EncodedConfirmedTransactionWithStatusMeta,
+        event_index: u16,
+        ring: Address,
+    ) -> Result<RingOrigin, AuditError> {
+        validate_signature(signature, &transaction)?;
+        resolve_loaded_addresses(&mut transaction)?;
+        let mut origin = confirmed_origin(transaction, event_index, ring)?;
+        if origin.event.kind() == ConfirmedEventKind::MeasuredDeposit {
+            origin.event = origin.event.finalized_at(signature, event_index);
+        }
+        Ok(origin)
     }
 
     fn resolve_loaded_addresses(
@@ -656,6 +762,20 @@ mod rpc {
                 .map_err(|error| unavailable(signature, error))?;
             confirmed_origin_for(signature, transaction, event_index, ring)
         }
+
+        async fn finalized_origin(
+            &self,
+            signature: Signature,
+            event_index: u16,
+            ring: Address,
+        ) -> Result<RingOrigin, AuditError> {
+            let transaction = self
+                .client()
+                .get_transaction_with_config(&signature, FINALIZED_ORIGIN_TRANSACTION_CONFIG)
+                .await
+                .map_err(|error| unavailable(signature, error))?;
+            finalized_origin_for(signature, transaction, event_index, ring)
+        }
     }
 
     /// The read runs on Tokio's blocking pool, as every other `Blocking` call does.
@@ -676,6 +796,24 @@ mod rpc {
             .map_err(|error| unavailable(signature, error))?
             .map_err(|error| unavailable(signature, error))?;
             confirmed_origin_for(signature, transaction, event_index, ring)
+        }
+
+        async fn finalized_origin(
+            &self,
+            signature: Signature,
+            event_index: u16,
+            ring: Address,
+        ) -> Result<RingOrigin, AuditError> {
+            let rpc = self.clone();
+            let transaction = tokio::task::spawn_blocking(move || {
+                rpc.inner()
+                    .client()
+                    .get_transaction_with_config(&signature, FINALIZED_ORIGIN_TRANSACTION_CONFIG)
+            })
+            .await
+            .map_err(|error| unavailable(signature, error))?
+            .map_err(|error| unavailable(signature, error))?;
+            finalized_origin_for(signature, transaction, event_index, ring)
         }
     }
 }

@@ -20,6 +20,8 @@ use crate::{
     encryption::auditor_view_tag,
     error::RowDisposition,
     history::{HistoryCursor, HistoryPosition, HistoryQuery, HistoryStream, PageEnd},
+    measured_deposit::MeasuredDeposit,
+    open_measured_deposit_for_auditor,
     origin::{ConfirmedEventKind, RingOrigin, TransactionOrigin},
     types::AuditedTransaction,
     AsyncRingIndexer, AuditError, RegisteredKeys,
@@ -112,11 +114,20 @@ impl<O: TransactionOrigin> RowOrigins<'_, O> {
         row: &ShieldedTransaction,
     ) -> Result<Option<RingOrigin>, AuditError> {
         let event_index = row.event_index.ok_or(AuditError::MissingEventIndex)?;
-        match self
-            .origin
-            .origin(row.tx_signature, event_index, self.ring)
-            .await
-        {
+        let result = match MeasuredDeposit::of(row) {
+            Ok(Some(_)) => {
+                self.origin
+                    .finalized_origin(row.tx_signature, event_index, self.ring)
+                    .await
+            }
+            Ok(None) => {
+                self.origin
+                    .origin(row.tx_signature, event_index, self.ring)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(confirmed) => Ok(Some(confirmed)),
             Err(error) => {
                 self.skipped.push(SkippedRow::of(row, error)?);
@@ -214,6 +225,7 @@ pub struct RingScan {
     max_pages: NonZeroUsize,
     indexer_config: Option<IndexerRpcConfig>,
     tracking_registry: Option<Address>,
+    measured_deposits: bool,
 }
 
 impl RingScan {
@@ -227,6 +239,7 @@ impl RingScan {
             max_pages: DEFAULT_MAX_PAGES,
             indexer_config: None,
             tracking_registry: None,
+            measured_deposits: false,
         }
     }
 
@@ -243,6 +256,13 @@ impl RingScan {
     /// The rail a ring `Transact` frame parses under.
     pub fn with_mode(mut self, mode: RingMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// A measured-enabled ring uses by-ring history because its proofless deposits publish no
+    /// auditor message tag. Resume with a cursor from the same stream.
+    pub fn with_measured_deposits(mut self) -> Self {
+        self.measured_deposits = true;
         self
     }
 
@@ -299,9 +319,7 @@ impl RingScan {
         let mut transactions = Vec::with_capacity(page.transactions.len());
         let mut skipped = page.skipped;
         for (transaction, confirmed) in &page.transactions {
-            let opened = confirmed
-                .audit_frame(mode)
-                .and_then(|frame| TransactionAudit::new(transaction, frame).run(auditor));
+            let opened = open_audit(transaction, confirmed, mode, auditor);
             match opened {
                 Ok(audited) => transactions.push(audited),
                 Err(error) => skipped.push(SkippedRow::of(transaction, error)?),
@@ -341,7 +359,11 @@ impl RingScan {
         let view_tag = auditor_view_tag(&self.auditor_key);
         let query = HistoryQuery {
             ring: self.ring_program_id,
-            stream: HistoryStream::Tags,
+            stream: if self.measured_deposits {
+                HistoryStream::Ring
+            } else {
+                HistoryStream::Tags
+            },
         };
         let page = Pages {
             position: query.position(self.cursor)?,
@@ -349,15 +371,29 @@ impl RingScan {
             page_size: self.page_size,
         }
         .read(|pagination_token, filters| async move {
-            indexer
-                .get_shielded_transactions_by_tags(
-                    vec![view_tag],
-                    pagination_token,
-                    Some(self.page_size.get()),
-                    filters,
-                    self.indexer_config,
-                )
-                .await
+            if self.measured_deposits {
+                indexer
+                    .get_shielded_transactions_by_ring(
+                        RingHistoryOptions {
+                            ring_program_id: self.ring_program_id,
+                            pagination_token,
+                            limit: Some(self.page_size.get()),
+                            filters,
+                        },
+                        self.indexer_config,
+                    )
+                    .await
+            } else {
+                indexer
+                    .get_shielded_transactions_by_tags(
+                        vec![view_tag],
+                        pagination_token,
+                        Some(self.page_size.get()),
+                        filters,
+                        self.indexer_config,
+                    )
+                    .await
+            }
         })
         .await?;
         let mut transactions = Vec::new();
@@ -374,7 +410,12 @@ impl RingScan {
             let Some(confirmed) = origins.read(&tx).await? else {
                 continue;
             };
-            if confirmed.requires_audit() {
+            if self.measured_deposits
+                && confirmed.event.kind() == ConfirmedEventKind::MeasuredDeposit
+            {
+                confirmed.bind_transaction(&mut tx, self.ring_program_id)?;
+                transactions.push((tx, confirmed));
+            } else if confirmed.requires_audit() {
                 confirmed.bind_transaction(&mut tx, self.ring_program_id)?;
                 if !tx
                     .messages
@@ -391,6 +432,19 @@ impl RingScan {
             next_cursor: page.next.map(|token| HistoryCursor { query, token }),
             skipped: origins.skipped,
         })
+    }
+}
+
+pub(crate) fn open_audit(
+    transaction: &ShieldedTransaction,
+    origin: &RingOrigin,
+    mode: RingMode,
+    auditor: &X25519Keypair,
+) -> Result<AuditedTransaction, AuditError> {
+    if origin.event.kind() == ConfirmedEventKind::MeasuredDeposit {
+        open_measured_deposit_for_auditor(transaction, origin, auditor)
+    } else {
+        TransactionAudit::new(transaction, origin.audit_frame(mode)?).run(auditor)
     }
 }
 
