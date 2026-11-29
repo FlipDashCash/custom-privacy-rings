@@ -206,24 +206,35 @@ impl RingTransfer<PublicOwners<'_>> {
     >(
         &self,
         client: &crate::RingClient<P, I>,
+        asset: spr_transaction::Mint,
     ) -> Result<crate::actual_output::MeasuredCertificate, RingError> {
         use bytemuck::Zeroable;
         use custom_ring_interface::{InstructionTag, PlainGroth16Proof, RootRead};
         use spr_transaction::{utxo::owner_utxo_hash, SOL_MINT};
 
-        let mut assembled = self.assemble(client).await?;
+        let mut assembled =
+            crate::projection::retry_projection_lag(|| self.assemble(client)).await?;
         let frame = &assembled.frame;
         let parts = &frame.parts;
         let read = RootRead::transfer(&assembled.config, false);
-        let invalid = || RingError::from(custom_ring_interface::CustomRingError::InvalidSettlementAccounts);
+        let invalid =
+            || RingError::from(custom_ring_interface::CustomRingError::InvalidSettlementAccounts);
         if !assembled.config.measured_deposits_enabled()
             || assembled.config.has_policy()
             || assembled.config.co_signers.covered().is_some()
-            || frame.proof_inputs.input_utxos.iter().any(|input| !input.is_dummy())
+            || frame
+                .proof_inputs
+                .input_utxos
+                .iter()
+                .any(|input| !input.is_dummy())
             || !parts.no_spend
             || !parts.public_owners
-            || parts.has_data || parts.ring_data || parts.entry || parts.vouched
-            || !parts.approval.is_empty() || parts.policy.is_some()
+            || parts.has_data
+            || parts.ring_data
+            || parts.entry
+            || parts.vouched
+            || !parts.approval.is_empty()
+            || parts.policy.is_some()
             || parts.own_revision.map(|revision| revision.value())
                 != (read == RootRead::Own).then_some(0)
             || !frame.accounts.owner_signers.is_empty()
@@ -231,19 +242,28 @@ impl RingTransfer<PublicOwners<'_>> {
         {
             return Err(invalid());
         }
-        let published: Vec<_> = frame.proof_inputs.output_utxos.iter()
-            .filter(|output| !output.is_compact()).collect();
-        let [change, output] = published.as_slice() else { return Err(invalid()); };
-        if change.is_dummy() || output.is_dummy()
-            || change.asset.asset != SOL_MINT || change.amount != 0 || output.amount != 1
+        let published: Vec<_> = frame
+            .proof_inputs
+            .output_utxos
+            .iter()
+            .filter(|output| !output.is_compact())
+            .collect();
+        let [change, output] = published.as_slice() else {
+            return Err(invalid());
+        };
+        if change.is_dummy()
+            || output.is_dummy()
+            || change.asset.asset != SOL_MINT
+            || change.amount != 0
+            || output.asset != asset
+            || output.amount != 1
             || change.ring_program_id != Some(self.ring.program_id())
             || output.ring_program_id != Some(self.ring.program_id())
         {
             return Err(invalid());
         }
-        let owner_utxo_hash = owner_utxo_hash(&output.owner_hash()?, &output.blinding)?;
-        let zero_change_owner_utxo_hash =
-            spr_transaction::utxo::owner_utxo_hash(&change.owner_hash()?, &change.blinding)?;
+        let output_owner_utxo_hash = owner_utxo_hash(&output.owner_hash()?, &output.blinding)?;
+        let zero_change_owner_utxo_hash = owner_utxo_hash(&change.owner_hash()?, &change.blinding)?;
         // Exporting a private transaction blinding is safe only after the
         // dummy-only check above: this descriptor has no funded input to reveal.
         let private_tx_blinding = frame.proof_inputs.private_tx_blinding()?;
@@ -260,7 +280,7 @@ impl RingTransfer<PublicOwners<'_>> {
         Ok(crate::actual_output::MeasuredCertificate {
             output_tree,
             registries,
-            owner_utxo_hash,
+            owner_utxo_hash: output_owner_utxo_hash,
             private_tx_blinding,
             zero_change_owner_utxo_hash,
             certificate,

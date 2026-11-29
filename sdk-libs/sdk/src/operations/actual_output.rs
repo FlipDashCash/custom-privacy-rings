@@ -6,45 +6,44 @@
 
 use custom_ring_interface::{
     actual_output::{ActualOutputIxData, ACTUAL_OUTPUT_FORMAT},
-    storage::StorageRegistry,
-    CustomRingError, InputTrees, InstructionTag, PlainGroth16Proof, RingAccount, RingRail,
-    RingTransactData, RootRead, MEMBER_REGISTRY_EMPTY_ROOT, STORAGE_PROGRAM_ID,
+    CustomRingError, InstructionTag, RingRail, RingTransactData, RootRead,
+    MEMBER_REGISTRY_EMPTY_ROOT,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
-use spr_client::{
-    prover::indexed::{IndexedTransferPreparation, IndexedTransferRail},
-    AsyncRpc,
-};
+use spr_client::{AsyncRpc, IndexerRpcConfig};
 use spr_interface::{
-    instruction::{CircuitId, DepositAssetKind, InterfaceTransfer, TransactProof, NO_UTXO_ROOT},
-    pda, N_PUBLIC_SLOTS, PROGRAM_ID_PUBKEY, SOL_INTERFACE, SPL_TOKEN_2022_PROGRAM_ID,
-    SPL_TOKEN_PROGRAM_ID,
-};
-use spr_keypair::{NullifierKey, PublicKey, ShieldedKeypair};
-use spr_program::{
     instruction::{
-        DepositAsset, TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
-        TransactSplDepositAccounts,
+        instruction_data::transact::NO_UTXO_ROOT, CircuitId, DepositAssetKind, InterfaceTransfer,
+        TransactProof,
     },
-    program::ACCOUNT_BLINDING_SEED,
-    ADDRESS_TREE_ID,
+    pda, N_PUBLIC_SLOTS, PROGRAM_ID_PUBKEY, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
 };
+use spr_keypair::{NullifierKey, PublicKey};
+use spr_program::{instruction::DepositAsset, ADDRESS_TREE_ID};
 use spr_transaction::{
-    instructions::transact::{ConfidentialTransaction, ExternalData, SppProofInputs},
+    instructions::transact::{ExternalData, SppProofInputs},
     utxo::{derive_output_blinding_seed, derive_transact_output_blinding, SppProofInputUtxo},
-    Mint, SppProofOutputUtxo, SOL_MINT,
+    SppProofOutputUtxo, SOL_MINT,
 };
 use zolana_ring_keys::RingAddress;
 
 use crate::{
     client::{RingClient, RingIndexerBackend},
-    fetch_asset_id_async,
-    pipeline::{AnonymousPayment, HiddenOwner, NoteData},
-    tree_id, CustomRing, CustomRingTransfer, CustomRingTransferInput, RingError,
+    deposit::PreparedRingDeposit,
+    live_registry,
+    pipeline::HiddenOwner,
+    tree_id, CustomRing, RingError,
 };
 
 const RESERVATION_OWNER_SEED: &[u8] = b"actual_output_reservation";
+// spr_program::program::ACCOUNT_BLINDING_SEED, which is gated on the
+// on-chain compression feature. SPP interprets this as a big-endian field.
+const ACCOUNT_BLINDING_SEED: [u8; 32] = {
+    let mut seed = [0; 32];
+    seed[31] = 1;
+    seed
+};
 
 /// Inputs for an amount-one certificate, not the amount ultimately deposited.
 /// The recipient and its viewing keys must not be used as public funders or payers.
@@ -57,24 +56,33 @@ pub struct ActualOutputDescriptorParams<'a> {
     pub reservation_payer: Address,
 }
 
-/// Public certificate material. Never populate this with a funded spend's private blinding.
+/// A prepared certificate and its one-use SPP address proof.
 #[derive(Clone)]
 pub struct ActualOutputDescriptor {
-    pub ring: CustomRing,
-    pub asset: Address,
-    pub output_tree: Address,
-    pub registries: Vec<Address>,
-    pub owner_utxo_hash: [u8; 32],
-    pub private_tx_blinding: [u8; 32],
-    pub zero_change_owner_utxo_hash: [u8; 32],
+    ring: CustomRing,
+    asset: DepositAsset,
+    authority: Address,
+    reservation_payer: Address,
+    output_tree: Address,
+    registries: Vec<Address>,
+    owner_utxo_hash: [u8; 32],
+    private_tx_blinding: [u8; 32],
+    zero_change_owner_utxo_hash: [u8; 32],
     /// Tagged canonical stock frame; the builder omits only its zero SPP proof slot.
-    pub certificate: Vec<u8>,
-    pub nullifier_root_index: u16,
-    pub reservation_proof: TransactProof,
+    certificate: Vec<u8>,
+    nullifier_root_index: u16,
+    reservation_proof: TransactProof,
 }
 
-/// Unsigned settlement parameters. The caller retains responsibility for signing,
-/// source-account isolation, simulation, expiry and the surrounding composition.
+impl ActualOutputDescriptor {
+    /// The certified owner commitment that selects the one-use reservation.
+    pub fn owner_utxo_hash(&self) -> [u8; 32] {
+        self.owner_utxo_hash
+    }
+}
+
+/// The source and signers must match preparation. The caller retains responsibility
+/// for signing, source-account isolation, simulation, expiry and the composition.
 pub struct ActualOutputSettlementParams<'a> {
     pub descriptor: &'a ActualOutputDescriptor,
     pub authority: Address,
@@ -107,7 +115,6 @@ pub async fn prepare_actual_output_descriptor<R: AsyncRpc, I: RingIndexerBackend
     if !policy.measured_deposits_enabled()
         || config.has_policy
         || config.co_signer_classes.is_some()
-        || params.recipient.ring_program_id != params.ring.program_id()
     {
         return Err(invalid());
     }
@@ -119,11 +126,7 @@ pub async fn prepare_actual_output_descriptor<R: AsyncRpc, I: RingIndexerBackend
         return Err(invalid());
     }
     if read == RootRead::Own {
-        let account = rpc.get_account(policy.records).await?.ok_or_else(invalid)?;
-        if account.owner != STORAGE_PROGRAM_ID {
-            return Err(invalid());
-        }
-        let records = StorageRegistry::from_data(&account.data).ok_or_else(invalid)?;
+        let records = live_registry(policy.records, rpc).await?;
         let newest = records.newest();
         if records.ring_id != params.ring.ring_id()?
             || records.tracking_registry != policy.tracking
@@ -136,56 +139,22 @@ pub async fn prepare_actual_output_descriptor<R: AsyncRpc, I: RingIndexerBackend
             return Err(invalid());
         }
     }
-    let mint_address = asset_mint(params.asset);
-    let mint = Mint::new(mint_address, fetch_asset_id_async(rpc, mint_address).await?);
-    let mut transaction = ConfidentialTransaction::new_deposit_with_ring(
-        tree_id(rpc, params.output_tree).await?,
-        params.reservation_payer,
-        params.ring.program_id(),
-    )?;
-    let settlement = match params.asset {
-        DepositAsset::Sol => {
-            transaction.deposit_sol(1, params.authority)?;
-            TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts {
-                recipient: params.authority,
-            })
+    let output_tree_id = tree_id(rpc, params.output_tree).await?;
+    if pda::tree(output_tree_id) != params.output_tree {
+        return Err(invalid());
+    }
+    if let DepositAsset::Spl(spl) = params.asset {
+        if spl.mint == SOL_MINT || spl.user_token == pda::spl_interface(&spl.mint) {
+            return Err(invalid());
         }
-        DepositAsset::Spl(spl) => {
-            check_token_program(spl.token_program)?;
-            transaction.deposit(mint, 1, spl.user_token)?;
-            TransactInterfaceTransferAccounts::SplDeposit(TransactSplDepositAccounts {
-                mint: spl.mint,
-                spl_interface: pda::spl_interface(&spl.mint),
-                token_authority: params.authority,
-                user_token_account: spl.user_token,
-                token_program: spl.token_program,
-            })
+        check_token_program(spl.token_program)?;
+        let mint = rpc.get_account(spl.mint).await?.ok_or_else(invalid)?;
+        if mint.owner != spl.token_program {
+            return Err(invalid());
         }
-    };
-    // Match PreparedRingDeposit: a fresh, unenrolled zero-key sender owns only
-    // the synthetic zero-SOL change. It never signs a public transaction.
-    let mut sender = ShieldedKeypair::new_ed25519()?;
-    sender.nullifier_key = NullifierKey::from_secret([0; 31]);
-    let transfer = CustomRingTransfer::new(CustomRingTransferInput {
-        ring: params.ring,
-        sender: &sender,
-        nullifier_key: Some(&sender.nullifier_key),
-        transaction,
-    })
-    .with_interface_transfer_accounts(vec![settlement])
-    .spend_public(sender.shielded_address()?.solana_address()?)
-    .with_payment(AnonymousPayment {
-        to: RingAddress {
-            recipient: params.recipient.recipient,
-            ring_program_id: params.recipient.ring_program_id,
-            list_salt: params.recipient.list_salt,
-        },
-        asset: mint,
-        amount: 1,
-        reply: None,
-        data: NoteData::default(),
-    })?;
-    let certificate = transfer.prove_measured_certificate(client).await?;
+    }
+    let prepared = PreparedRingDeposit::draw_measured(&params, output_tree_id, rpc).await?;
+    let certificate = prepared.prove_measured_certificate(client).await?;
     if certificate.output_tree != params.output_tree
         || certificate.registries != policy.root_registries(read).collect::<Vec<_>>()
     {
@@ -200,7 +169,9 @@ pub async fn prepare_actual_output_descriptor<R: AsyncRpc, I: RingIndexerBackend
     .await?;
     Ok(ActualOutputDescriptor {
         ring: params.ring,
-        asset: mint_address,
+        asset: params.asset,
+        authority: params.authority,
+        reservation_payer: params.reservation_payer,
         output_tree: certificate.output_tree,
         registries: certificate.registries,
         owner_utxo_hash: certificate.owner_utxo_hash,
@@ -258,13 +229,14 @@ async fn prove_reservation<R: AsyncRpc, I: RingIndexerBackend>(
 ) -> Result<(u16, TransactProof), RingError> {
     let (_, input) = reservation_input(ring, commitment)?;
     let nullifier = input.nullifier();
-    let prepared = IndexedTransferPreparation {
-        transaction: reservation_inputs(input, payer)?,
-        rail: IndexedTransferRail::Confidential,
-    }
-    .prepare(&NullifierKey::from_secret([0; 31]))?;
-    let proven = client.prover().prove_indexed(&prepared).await?;
-    let data = proven.data;
+    let rpc = client.zolana();
+    let data = rpc
+        .prove_transact(
+            reservation_inputs(input, payer)?,
+            Some(IndexerRpcConfig::at_slot(rpc.get_slot().await?)),
+            &NullifierKey::from_secret([0; 31]),
+        )
+        .await?;
     let ([input], [root]) = (data.inputs.as_slice(), data.tree_contexts.as_slice()) else {
         return Err(invalid());
     };
@@ -275,7 +247,6 @@ async fn prove_reservation<R: AsyncRpc, I: RingIndexerBackend>(
         || !data.interface_transfers.is_empty()
         || !data.messages.is_empty()
         || root.utxo_tree_root_index != NO_UTXO_ROOT
-        || proven.input_tree_ids != [ADDRESS_TREE_ID]
     {
         return Err(invalid());
     }
@@ -290,33 +261,40 @@ pub fn build_settle_actual_output_instruction(
     let descriptor = params.descriptor;
     if params.minimum_output == 0
         || !(1..=2).contains(&descriptor.registries.len())
-        || asset_mint(params.asset) != descriptor.asset
+        || params.asset != descriptor.asset
+        || params.authority != descriptor.authority
+        || params.reservation_payer != descriptor.reservation_payer
     {
         return Err(invalid());
     }
     let system = solana_sdk_ids::system_program::ID;
-    let (kind, group) = match params.asset {
+    let (kind, leg, group) = match descriptor.asset {
         DepositAsset::Sol => (
             DepositAssetKind::Sol,
+            InterfaceTransfer::SolDeposit { amount: 1 },
             vec![
                 AccountMeta::new_readonly(system, false),
-                AccountMeta::new(Address::new_from_array(SOL_INTERFACE), false),
+                AccountMeta::new(pda::sol_interface(), false),
             ],
         ),
         DepositAsset::Spl(spl) => {
-            check_token_program(spl.token_program)?;
             if params.keep_lamports != 0 {
                 return Err(invalid());
             }
+            let (interface, bump) = pda::spl_interface_with_bump(&spl.mint);
             (
                 DepositAssetKind::Spl {
-                    spl_interface_bump: pda::spl_interface_bump(spl.mint.as_array()),
+                    spl_interface_bump: bump,
+                },
+                InterfaceTransfer::SplDeposit {
+                    amount: 1,
+                    spl_interface_bump: bump,
                 },
                 vec![
                     AccountMeta::new_readonly(spl.token_program, false),
                     AccountMeta::new_readonly(spl.mint, false),
                     AccountMeta::new(spl.user_token, false),
-                    AccountMeta::new(pda::spl_interface(&spl.mint), false),
+                    AccountMeta::new(interface, false),
                 ],
             )
         }
@@ -329,20 +307,30 @@ pub fn build_settle_actual_output_instruction(
         private_tx_blinding: descriptor.private_tx_blinding,
         zero_change_owner_utxo_hash: descriptor.zero_change_owner_utxo_hash,
         asset: kind,
-        certificate: compact_certificate(&descriptor.certificate)?,
+        certificate: compact_certificate(
+            &descriptor.certificate,
+            leg,
+            descriptor.registries.len() == 2,
+        )?,
         nullifier_root_index: descriptor.nullifier_root_index,
         reservation_proof: descriptor.reservation_proof,
     };
-    let body = wincode::serialize(&request).map_err(|_| invalid())?;
-    ActualOutputIxData::parse(&body)?;
-    let restored = request.parse_certificate()?.recovery_body();
-    if restored.get(9..) != Some(descriptor.certificate.as_slice()) {
+    let restored = request.parse_certificate()?.transact().data().encode()?;
+    if descriptor.certificate.get(1..) != Some(restored.as_slice()) {
         return Err(invalid());
     }
     let (owner, input) = reservation_input(descriptor.ring, descriptor.owner_utxo_hash)?;
     let tree = pda::tree(ADDRESS_TREE_ID);
-    let mut accounts = vec![AccountMeta::new_readonly(descriptor.ring.policy_pda(), false)];
-    accounts.extend(descriptor.registries.iter().map(|key| AccountMeta::new_readonly(*key, false)));
+    let mut accounts = vec![AccountMeta::new_readonly(
+        descriptor.ring.policy_pda(),
+        false,
+    )];
+    accounts.extend(
+        descriptor
+            .registries
+            .iter()
+            .map(|key| AccountMeta::new_readonly(*key, false)),
+    );
     accounts.extend([
         AccountMeta::new(params.reservation_payer, true),
         AccountMeta::new_readonly(system, false),
@@ -356,54 +344,60 @@ pub fn build_settle_actual_output_instruction(
     ]);
     accounts.extend(group);
     let mut data = vec![InstructionTag::SettleActualOutput as u8];
-    data.extend(body);
-    Ok(Instruction { program_id: descriptor.ring.program_id(), accounts, data })
+    data.extend(wincode::serialize(&request).map_err(|_| invalid())?);
+    Ok(Instruction {
+        program_id: descriptor.ring.program_id(),
+        accounts,
+        data,
+    })
 }
 
-fn compact_certificate(certificate: &[u8]) -> Result<Vec<u8>, RingError> {
+fn compact_certificate(
+    certificate: &[u8],
+    leg: InterfaceTransfer,
+    own: bool,
+) -> Result<Vec<u8>, RingError> {
     let (&tag, frame) = certificate.split_first().ok_or_else(invalid)?;
     if tag != InstructionTag::Transfer as u8 {
         return Err(invalid());
     }
     let parsed = RingTransactData::parse(frame, RingRail::Anonymous)?;
     let data = parsed.data();
-    if !data.no_spend || !data.public_owners || data.has_data || data.ring_data
-        || data.entry || data.vouched || data.policy.is_some() || !data.approval.is_empty()
-        || data.own_revision.is_some_and(|revision| revision.value() != 0)
-        || data.outputs.len() != 2 || data.outputs.iter().any(|output| output.is_exit())
-        || !matches!(data.interface_transfers.as_slice(),
-            [InterfaceTransfer::SolDeposit { amount: 1 }]
-            | [InterfaceTransfer::SplDeposit { amount: 1, .. }])
-        || bytemuck::bytes_of(data.spp_proof).iter().any(|byte| *byte != 0)
+    let proof = bytemuck::bytes_of(data.spp_proof);
+    if !data.no_spend
+        || !data.public_owners
+        || data.has_data
+        || data.ring_data
+        || data.entry
+        || data.vouched
+        || data.policy.is_some()
+        || !data.approval.is_empty()
+        || data.own_revision.map(|revision| revision.value()) != own.then_some(0)
+        || data.outputs.len() != 2
+        || data.outputs.iter().any(|output| output.is_exit())
+        || data.interface_transfers.as_slice() != [leg]
+        || proof.iter().any(|byte| *byte != 0)
         || data.encode()?.as_slice() != frame
     {
         return Err(invalid());
     }
-    // The stock frame ends in nullifiers and TreeContext values. Use the stock
-    // TreeContext codec for their variable widths, never search for zero bytes.
-    let encode_context = |context| wincode::serialize(&context).map_err(|_| invalid());
-    let trees_len = match data.input_trees {
-        InputTrees::One(context) => encode_context(context)?.len(),
-        InputTrees::Two { first, second, .. } => data.nullifiers.len().div_ceil(8)
-            + encode_context(first)?.len() + encode_context(second)?.len(),
-    };
-    let width = core::mem::size_of::<PlainGroth16Proof>();
-    let offset = certificate.len()
-        .checked_sub(data.nullifiers.len() * 32 + trees_len + width)
+    // The stock parser borrows the proof from the original frame. Use that
+    // byte range directly, including when the variable-length tail changes.
+    let start = proof
+        .as_ptr()
+        .addr()
+        .checked_sub(certificate.as_ptr().addr())
         .ok_or_else(invalid)?;
-    if certificate[offset..offset + width].iter().any(|byte| *byte != 0) {
-        return Err(invalid());
-    }
-    Ok([&certificate[..offset], &certificate[offset + width..]].concat())
-}
-
-fn asset_mint(asset: DepositAsset) -> Address {
-    match asset { DepositAsset::Sol => SOL_MINT, DepositAsset::Spl(spl) => spl.mint }
+    let end = start.checked_add(proof.len()).ok_or_else(invalid)?;
+    let prefix = certificate.get(..start).ok_or_else(invalid)?;
+    let suffix = certificate.get(end..).ok_or_else(invalid)?;
+    Ok([prefix, suffix].concat())
 }
 
 fn check_token_program(program: Address) -> Result<(), RingError> {
     if program.as_array() != &SPL_TOKEN_PROGRAM_ID
-        && program.as_array() != &SPL_TOKEN_2022_PROGRAM_ID {
+        && program.as_array() != &SPL_TOKEN_2022_PROGRAM_ID
+    {
         return Err(invalid());
     }
     Ok(())
