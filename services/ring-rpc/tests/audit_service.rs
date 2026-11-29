@@ -13,6 +13,8 @@ mod cosign_relay;
 mod coverage_failures;
 #[path = "audit_service/frame_repairs.rs"]
 mod frame_repairs;
+#[path = "audit_service/measured_deposits.rs"]
+mod measured_deposits;
 #[path = "audit_service/reader_grants.rs"]
 mod reader_grants;
 #[path = "audit_service/record_updates.rs"]
@@ -389,6 +391,8 @@ struct StaticSource {
     owner_signers: HashMap<Signature, Vec<Address>>,
     /// Confirmed deposits and merges do not carry transfer auditor messages.
     confirmed_events: HashMap<(Signature, u16), zolana_ring_client::ConfirmedEvent>,
+    /// Full finalized RPC origins for measured deposits.
+    confirmed_origins: HashMap<(Signature, u16), RingOrigin>,
     next_cursor: Option<Vec<u8>>,
     scanned_through: Option<Vec<u8>>,
     /// Per ring, so a read can never be authorized against another ring's
@@ -676,16 +680,22 @@ impl TransactionSource for StaticSource {
         }
     }
 
-    fn transaction_origin(
+    async fn transaction_origin(
         &self,
         signature: Signature,
         event_index: u16,
         _ring: Address,
-    ) -> impl Future<Output = Result<RingOrigin, AuditError>> + Send {
-        let undecodable = self.undecodable.lock().unwrap().contains(&signature);
-        let stack_fault = self.stack_faults.contains(&signature);
-        let origin = self
-            .origins
+    ) -> Result<RingOrigin, AuditError> {
+        if self.undecodable.lock().unwrap().contains(&signature) {
+            return Err(AuditError::InvalidTransactData("forged".to_owned()));
+        }
+        if self.stack_faults.contains(&signature) {
+            return Err(AuditError::InvalidStackHeight(4));
+        }
+        if let Some(origin) = self.confirmed_origins.get(&(signature, event_index)) {
+            return Ok(origin.clone());
+        }
+        self.origins
             .get(&(signature, event_index))
             .copied()
             .map(|ring_invoked| RingOrigin {
@@ -728,14 +738,7 @@ impl TransactionSource for StaticSource {
             .ok_or_else(|| AuditError::Unavailable {
                 signature,
                 message: "not found".to_owned(),
-            });
-        async move {
-            match (undecodable, stack_fault) {
-                (true, _) => Err(AuditError::InvalidTransactData("forged".to_owned())),
-                (_, true) => Err(AuditError::InvalidStackHeight(4)),
-                (false, false) => origin,
-            }
-        }
+            })
     }
 
     fn ring_config(
@@ -1075,6 +1078,7 @@ impl Fixture {
             frames: self.frames.clone(),
             owner_signers: HashMap::new(),
             confirmed_events: HashMap::new(),
+            confirmed_origins: HashMap::new(),
             next_cursor: Some(vec![7, 7]),
             scanned_through: None,
             configs: HashMap::from([(

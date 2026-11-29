@@ -145,8 +145,9 @@ impl WalletScan<'_> {
 
     pub fn fetch_notes(self, ctx: &Context) -> Result<RingWalletNotes> {
         let store = ctx.anonymous_wallet_store(self.keys.identity_viewing_pubkey());
+        let origin = ctx.chain().rpc();
         let sender_audit = RingSenderAudit {
-            origin: ctx.chain().rpc(),
+            origin,
             ring: ctx.ring.program_id(),
             mode: self.config.mode,
             auditor_pk: self.config.auditor_pubkey,
@@ -156,7 +157,8 @@ impl WalletScan<'_> {
             sync: RingWalletSync::new(self.keys, self.assets)
                 .with_indexer_config(IndexerRpcConfig::at_slot(rpc.get_slot()?))
                 .with_chain_assets(&|| crate::assets::ring_assets(rpc))
-                .with_sender_audit(&sender_audit),
+                .with_sender_audit(&sender_audit)
+                .with_measured_origin(origin),
             store: &store,
             watch: (self.config.mode == RingMode::Anonymous).then_some(ctx.ring.program_id()),
         }

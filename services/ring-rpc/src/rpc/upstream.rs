@@ -82,6 +82,7 @@ pub trait TransactionSource: Send + Sync {
         request: MergeAuditRequest<'a>,
     ) -> impl Future<Output = Result<MergeAuditPage, AuditError>> + Send + 'a;
 
+    /// The canonical origin of one event fetched at finalized commitment.
     fn transaction_origin(
         &self,
         signature: Signature,
@@ -461,7 +462,7 @@ impl TransactionSource for ChainSource {
                     ring: request.ring,
                     position: request.position,
                     limit: request.limit,
-                    selection: HistorySelection::Tag(request.tag),
+                    selection: HistorySelection::AuditorTag(request.tag),
                 },
                 &FinalizedUpstreams {
                     rpc: &self.rpc,

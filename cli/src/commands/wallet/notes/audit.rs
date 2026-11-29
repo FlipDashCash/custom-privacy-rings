@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use custom_ring_interface::RingMode;
+use custom_ring_sdk::CustomRingConfig;
 use solana_address::Address;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{NullifierKey, X25519Keypair};
@@ -33,9 +34,7 @@ pub fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     let auditor = ring_auditor_key(ctx)?;
     let tracking = ctx.block(ctx.ring.require_policy(ctx.chain()))?.tracking;
-    let mut scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
-        .with_mode(config.mode)
-        .with_tracking_registry(tracking);
+    let mut scan = ring_scan(ctx, &auditor, &config, tracking);
     if let Some(cursor) = &args.cursor {
         scan = scan.with_cursor(
             cursor
@@ -46,7 +45,7 @@ pub fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
     let chain = ctx.chain();
     let page = ctx.block(scan.audit(&auditor, chain.indexer(), chain.rpc()))?;
     let senders = match config.mode {
-        RingMode::Anonymous => HiddenSenders::read(ctx, &auditor, config.mode, &tracking)?,
+        RingMode::Anonymous => HiddenSenders::read(ctx, &auditor, &config, &tracking)?,
         RingMode::Confidential => HiddenSenders::default(),
     };
     for transaction in &page.transactions {
@@ -57,6 +56,22 @@ pub fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
         line("next cursor", cursor);
     }
     Ok(())
+}
+
+fn ring_scan(
+    ctx: &Context,
+    auditor: &X25519Keypair,
+    config: &CustomRingConfig,
+    tracking: Address,
+) -> RingScan {
+    let scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
+        .with_mode(config.mode)
+        .with_tracking_registry(tracking);
+    if config.account().measured_deposits_enabled() {
+        scan.with_measured_deposits()
+    } else {
+        scan
+    }
 }
 
 /// The owner of the note each nullifier spends, over the ring's whole history.
@@ -71,14 +86,14 @@ impl HiddenSenders {
     fn read(
         ctx: &Context,
         auditor: &X25519Keypair,
-        mode: RingMode,
+        config: &CustomRingConfig,
         tracking: &Address,
     ) -> Result<Self> {
         // A zero key note spends under the public zero secret, every other under the enrolled key.
         let zero = NullifierKey::from_secret([0; 31]);
         let mut keys = HashMap::new();
         let mut spent = HashMap::new();
-        for (hash, utxo) in created_notes(ctx, auditor, mode, tracking)? {
+        for (hash, utxo) in created_notes(ctx, auditor, config, tracking)? {
             let owner = Address::new_from_array(utxo.owner_key);
             let key = match keys.entry(owner) {
                 Entry::Occupied(held) => held.into_mut(),
@@ -113,16 +128,14 @@ impl HiddenSenders {
 fn created_notes(
     ctx: &Context,
     auditor: &X25519Keypair,
-    mode: RingMode,
+    config: &CustomRingConfig,
     tracking: &Address,
 ) -> Result<Vec<([u8; 32], AuditedUtxo)>> {
     let chain = ctx.chain();
     let mut notes = Vec::new();
     let mut cursor = None;
     loop {
-        let mut scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
-            .with_mode(mode)
-            .with_tracking_registry(*tracking);
+        let mut scan = ring_scan(ctx, auditor, config, *tracking);
         if let Some(cursor) = cursor.take() {
             scan = scan.with_cursor(cursor);
         }

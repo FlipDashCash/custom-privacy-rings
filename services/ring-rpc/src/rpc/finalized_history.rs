@@ -32,8 +32,8 @@ use spr_indexer_api::{Context, PaginationToken, TransactionEvents};
 use spr_transaction::ShieldedTransaction;
 use tokio::sync::Mutex;
 use zolana_ring_client::{
-    history::HistoryPosition, AuditError, ConfirmedRingOrigins, RingOrigin,
-    ORIGIN_TRANSACTION_CONFIG,
+    history::HistoryPosition, AuditError, ConfirmedEventKind, ConfirmedRingOrigins, RingOrigin,
+    FINALIZED_ORIGIN_TRANSACTION_CONFIG,
 };
 
 use crate::upstream::RingFrame;
@@ -57,7 +57,7 @@ struct RingHistory {
 #[derive(Clone, Copy)]
 pub(crate) enum HistorySelection {
     Ring,
-    Tag([u8; 32]),
+    AuditorTag([u8; 32]),
 }
 
 pub(crate) struct FinalizedPage {
@@ -162,8 +162,7 @@ impl FinalizedHistory {
         // 2. Every returned signature binds its canonical origins to its indexed events.
         let mut data = Vec::with_capacity(window.entries.len());
         for entry in window.entries {
-            let mut events = request.events(entry, source).await?;
-            events.retain(|transaction| request.selection.includes(transaction));
+            let events = request.events(entry, source).await?;
             data.push(TransactionEvents {
                 slot: entry.slot,
                 signature: entry.signature,
@@ -252,7 +251,7 @@ impl FinalizedPage {
         entry: SignatureEntry,
         source: &S,
     ) -> Result<Vec<ShieldedTransaction>, ClientError> {
-        bound_events(self.ring, entry, source).await
+        bound_events(self.ring, entry, self.selection, source).await
     }
 }
 
@@ -260,6 +259,7 @@ impl FinalizedPage {
 async fn bound_events<S: FinalizedSource>(
     ring: Address,
     entry: SignatureEntry,
+    selection: HistorySelection,
     source: &S,
 ) -> Result<Vec<ShieldedTransaction>, ClientError> {
     if !entry.succeeded {
@@ -285,19 +285,22 @@ async fn bound_events<S: FinalizedSource>(
         entry,
         canonical,
         indexed: indexed.transactions,
+        selection,
     }
     .read()
 }
 
 impl HistorySelection {
-    fn includes(self, transaction: &ShieldedTransaction) -> bool {
+    fn includes(self, transaction: &ShieldedTransaction, kind: ConfirmedEventKind) -> bool {
         match self {
             Self::Ring => true,
-            Self::Tag(tag) => {
-                transaction
-                    .messages
-                    .iter()
-                    .any(|message| message.view_tag == tag)
+            Self::AuditorTag(tag) => {
+                // Its auditor stream is inside the certificate, absent from SPP messages.
+                kind == ConfirmedEventKind::MeasuredDeposit
+                    || transaction
+                        .messages
+                        .iter()
+                        .any(|message| message.view_tag == tag)
                     || transaction
                         .output_slots
                         .iter()
@@ -643,6 +646,7 @@ struct BoundEvents {
     entry: SignatureEntry,
     canonical: CanonicalOrigins,
     indexed: Vec<IndexedShieldedTransaction>,
+    selection: HistorySelection,
 }
 
 impl BoundEvents {
@@ -665,10 +669,20 @@ impl BoundEvents {
                     if transaction.ring_program_id.is_none() {
                         transaction.ring_program_id = Some(self.ring);
                     }
+                    let kind = origin.event.kind();
+                    if kind == ConfirmedEventKind::MeasuredDeposit
+                        && transaction.ring_config.is_none()
+                    {
+                        // Photon omits ring metadata on signature lookups. The finalized
+                        // ring_deposit origin checked its authority account against the ring PDA.
+                        transaction.ring_config = origin.pool_accounts.get(2).copied();
+                    }
                     origin
                         .bind_transaction(&mut transaction, self.ring)
                         .map_err(history_error)?;
-                    events.insert(indexed.event_index, transaction);
+                    if self.selection.includes(&transaction, kind) {
+                        events.insert(indexed.event_index, transaction);
+                    }
                 }
                 None if transaction.ring_program_id == Some(self.ring) => {
                     return Err(invalid_history())
@@ -710,7 +724,7 @@ impl FinalizedUpstreams<'_> {
             slot: frame.slot,
             succeeded: true,
         };
-        bound_events(frame.ring, entry, self).await
+        bound_events(frame.ring, entry, HistorySelection::Ring, self).await
     }
 }
 
@@ -760,12 +774,10 @@ impl FinalizedSource for FinalizedUpstreams<'_> {
     }
 
     async fn origins(&self, read: OriginRead) -> Result<CanonicalOrigins, AuditError> {
-        let mut config = ORIGIN_TRANSACTION_CONFIG;
-        config.commitment = Some(CommitmentConfig::finalized());
         let transaction = self
             .rpc
             .client()
-            .get_transaction_with_config(&read.signature, config)
+            .get_transaction_with_config(&read.signature, FINALIZED_ORIGIN_TRANSACTION_CONFIG)
             .await
             .map_err(|error| AuditError::Unavailable {
                 signature: read.signature,
@@ -777,7 +789,7 @@ impl FinalizedSource for FinalizedUpstreams<'_> {
             transaction,
             ring: read.ring,
         }
-        .read()?;
+        .read_finalized()?;
         Ok(CanonicalOrigins { slot, origins })
     }
 
@@ -804,6 +816,10 @@ fn invalid_history() -> ClientError {
 }
 
 #[cfg(test)]
+#[path = "../../../../sdk-libs/client/tests/common/measured.rs"]
+mod measured_fixture;
+
+#[cfg(test)]
 mod tests {
     use std::{
         sync::{
@@ -813,6 +829,7 @@ mod tests {
         time::Duration,
     };
 
+    use spr_keypair::{ShieldedKeypair, SigningKey, X25519Keypair};
     use tokio::sync::Notify;
     use zolana_ring_client::history::PageEnd;
 
@@ -1360,12 +1377,62 @@ mod tests {
         assert_eq!(source.tips.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn auditor_tag_pages_bind_measured_signature_rows_that_omit_ring_metadata() {
+        let owner = ShieldedKeypair::from_keypair(SigningKey::from_ed25519_bytes(&[7; 32]))
+            .unwrap()
+            .shielded_address()
+            .unwrap();
+        let deposit = measured_fixture::deposit(
+            RING,
+            &owner,
+            X25519Keypair::from_bytes(&[1; 32]).pubkey(),
+            spr_transaction::SOL_MINT,
+            1234,
+            7,
+        );
+        let entry = SignatureEntry {
+            signature: deposit.row.tx_signature,
+            slot: deposit.row.slot,
+            succeeded: true,
+        };
+        let origins = ConfirmedRingOrigins {
+            signature: entry.signature,
+            transaction: serde_json::from_value(deposit.canonical).unwrap(),
+            ring: RING,
+        }
+        .read_finalized()
+        .unwrap();
+        let read = |transaction| {
+            BoundEvents {
+                ring: RING,
+                entry,
+                canonical: CanonicalOrigins {
+                    slot: entry.slot,
+                    origins: origins.clone(),
+                },
+                indexed: vec![IndexedShieldedTransaction {
+                    event_index: 0,
+                    transaction,
+                }],
+                selection: HistorySelection::AuditorTag([9; 32]),
+            }
+            .read()
+        };
+        let mut indexed = deposit.row.clone();
+        indexed.ring_program_id = None;
+        indexed.ring_config = None;
+        assert_eq!(read(indexed.clone()).unwrap(), vec![deposit.row]);
+        indexed.ring_config = Some(Address::new_from_array([3; 32]));
+        assert!(read(indexed).is_err());
+    }
+
     #[tokio::test]
     async fn tag_pages_bound_work_by_examined_signatures() {
         let history = FinalizedHistory::default();
         let source = Source::new(&[entry(1), entry(2), entry(3)]);
         let mut page = request(HistoryPosition::default());
-        page.selection = HistorySelection::Tag([9; 32]);
+        page.selection = HistorySelection::AuditorTag([9; 32]);
         let page = history.read(page, &source).await.unwrap();
         assert_eq!(page.data.len(), 1);
         assert!(page.data[0].events.is_empty());

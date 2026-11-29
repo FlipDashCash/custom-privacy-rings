@@ -10,6 +10,7 @@ use spr_transaction::{instructions::transact::canonical_shape, ShieldedTransacti
 use zolana_ring_client::{
     auditor_view_tag, confirmed_merge,
     history::{HistoryCursor, HistoryPosition, HistoryQuery, HistoryStream, PageEnd},
+    open_measured_deposit_for_auditor,
     rpc::{
         cursor_in_bounds, limit_in_bounds, utxo_hashes_in_bounds, Attestation, AuditedMergesPage,
         AuditedUtxosAttestation, AuditedUtxosPage, AuditorKeyStatement, AuthorityAuth,
@@ -653,7 +654,7 @@ impl<S: TransactionSource> AuditService<S> {
         .await
     }
 
-    /// Opens the ring's transfers, audited deposits and merges from the durable position.
+    /// Opens the ring's transfers, deposits and merges from the durable position.
     pub async fn backfill_utxos(&self) -> Result<(), RingRpcError> {
         let store = self.shared.store(self.ring);
         let Some(config) = self.shared.source.ring_config(self.ring).await? else {
@@ -987,9 +988,12 @@ impl<S: TransactionSource> AuditService<S> {
         bound: BoundTransaction<'_>,
         store: &AuditStore,
     ) -> Result<AuditedTransaction, AuditError> {
-        let mut audited =
+        let mut audited = if bound.origin.event.kind() == ConfirmedEventKind::MeasuredDeposit {
+            open_measured_deposit_for_auditor(bound.transaction, bound.origin, &self.auditor)?
+        } else {
             TransactionAudit::new(bound.transaction, bound.origin.audit_frame(bound.mode)?)
-                .run(&self.auditor)?;
+                .run(&self.auditor)?
+        };
         audited.resolve_owners(self.ring, |owner| store.registered_key(owner))?;
         Ok(audited)
     }
@@ -1187,7 +1191,8 @@ impl<S: TransactionSource> AuditService<S> {
                 }
                 continue;
             }
-            if !origin.requires_audit() {
+            let measured = origin.event.kind() == ConfirmedEventKind::MeasuredDeposit;
+            if !measured && !origin.requires_audit() {
                 if let Err(error) = bound {
                     log::warn!(
                         "ring {} event {}:{event_index} opened no UTXOs because {}",
@@ -1218,7 +1223,14 @@ impl<S: TransactionSource> AuditService<S> {
                 observe_all(work, &tx, created_in, |_| InputRead::Spend);
                 work.mark_read(created_in);
             }
-            let result = opened.and_then(|opened| Ok((opened, origin.spenders(mode)?)));
+            let result = opened.and_then(|opened| {
+                let spenders = if measured {
+                    Vec::new()
+                } else {
+                    origin.spenders(mode)?
+                };
+                Ok((opened, spenders))
+            });
             match result {
                 Ok((opened, spenders)) => items.push(
                     ConfirmedAudit {
