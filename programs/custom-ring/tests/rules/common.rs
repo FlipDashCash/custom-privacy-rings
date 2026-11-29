@@ -74,9 +74,11 @@ pub enum Setup {
     LimitedPolicy,
     Anonymous,
     AnonymousPolicy,
+    AnonymousMeasured,
     /// Bound to no records, it holds no thresholds and reads the tracking root alone.
     Bare,
     BareAnonymous,
+    BareAnonymousMeasured,
 }
 
 impl Setup {
@@ -86,6 +88,7 @@ impl Setup {
             Self::Policy | Self::LimitedPolicy => RingKind::Policy,
             Self::Anonymous | Self::BareAnonymous => RingKind::Anonymous,
             Self::AnonymousPolicy => RingKind::AnonymousPolicy,
+            Self::AnonymousMeasured | Self::BareAnonymousMeasured => RingKind::AnonymousMeasured,
         }
     }
 }
@@ -199,8 +202,11 @@ impl Ring {
                 auditor_pubkey: auditor_pubkey(),
                 kind: setup.kind(),
                 roles: ring.roles.addresses(),
-                policy: (!matches!(setup, Setup::Bare | Setup::BareAnonymous))
-                    .then_some(PolicyBindingIxData { table }),
+                policy: (!matches!(
+                    setup,
+                    Setup::Bare | Setup::BareAnonymous | Setup::BareAnonymousMeasured
+                ))
+                .then_some(PolicyBindingIxData { table }),
             },
             curators: &[],
         }

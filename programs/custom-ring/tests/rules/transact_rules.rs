@@ -2,14 +2,15 @@
 
 use bytemuck::Zeroable;
 use custom_ring_interface::{
+    actual_output::MEASURED_NOTE_RING_DATA_HASH,
     cosign::ApprovalMask,
     funder_account_position, input_flag,
     key_catalog::{FrameKey, RingCircuit},
     shape_flag, spl_withdrawal_count, tag, transact_flag, AnonymousProofData, CoSignScope,
     CustomRingError, CustomRingProof, FramedSenderBundle, InputTrees, PlainGroth16Proof,
-    PolicyProof, RingOutput, RingPolicy, RingRail, RingRole, RingTransactData, RootRead, SlotBody,
-    EXIT_RECORD_LEN, RING_RECORD_LEN, RING_TRANSACT_RING_CONFIG_INDEX, SENDER_BUNDLE_LEN,
-    TRANSACT_PAYER_INDEX,
+    PolicyProof, RecordKind, RingOutput, RingPolicy, RingRail, RingRole, RingTransactData,
+    RootRead, SlotBody, EXIT_RECORD_LEN, RING_RECORD_LEN, RING_TRANSACT_RING_CONFIG_INDEX,
+    SENDER_BUNDLE_LEN, TRANSACT_PAYER_INDEX,
 };
 use solana_address::Address;
 use solana_bn254::compression::prelude::alt_bn128_g2_compress_be;
@@ -211,6 +212,16 @@ impl Fixture {
         if let Some(sender) = &mut data.sender {
             sender.body = &self.bundle;
         }
+    }
+
+    fn publish_ring_data<'a>(&'a self, data: &mut RingTransactData<'a>) {
+        data.ring_data = true;
+        let len = data.record_form().published_len(RecordKind::Ring);
+        for (output, record) in data.outputs.iter_mut().zip(&self.records) {
+            output.body = SlotBody::Recipient(&record[..len]);
+            output.record = &record[..len];
+        }
+        self.fit_stream(data);
     }
 }
 
@@ -1605,6 +1616,78 @@ fn an_anonymous_ring_delegate_settles_on_the_authority_rail() {
     assert!(data.anonymous.is_none());
     let bytes = data.encode().unwrap();
     reaches_verification(delegate_move(&mut ring, &delegate, &data, bytes));
+}
+
+#[test]
+fn measured_ring_transfer_and_deposit_require_zero_output_ring_data() {
+    let fixture = Fixture::new();
+    let mut measured = Ring::new(Setup::AnonymousMeasured);
+    let mut ordinary = Ring::new(Setup::Anonymous);
+    for deposit in [false, true] {
+        let mut data = fixture.public_owners(2, 2, false);
+        if deposit {
+            data.no_spend = true;
+            data.interface_transfers = vec![InterfaceTransfer::SolDeposit { amount: 5 }];
+        }
+        fixture.fit_stream(&mut data);
+        let send_frame = |ring: &mut Ring, data: &RingTransactData<'_>| {
+            let payer = ring.payer.pubkey();
+            let owners = (!deposit).then(|| AccountMeta::new_readonly(payer, true));
+            let mut spp = spp_list(&payer, data, owners.as_slice());
+            if deposit {
+                spp.extend([
+                    AccountMeta::new(Address::new_unique(), false),
+                    AccountMeta::new(payer, true),
+                ]);
+            }
+            send(
+                ring,
+                tag::TRANSFER,
+                vec![],
+                data.encode().unwrap(),
+                spp,
+                &[],
+            )
+        };
+        // The transaction-level extension is independent of the output record flag.
+        data.extensions.ring_data_hash = Some(&MEASURED_NOTE_RING_DATA_HASH);
+        reaches_verification(send_frame(&mut measured, &data));
+        fixture.publish_ring_data(&mut data);
+        refused(
+            send_frame(&mut measured, &data),
+            CustomRingError::FlagNotAllowed,
+        );
+        reaches_verification(send_frame(&mut ordinary, &data));
+    }
+}
+
+#[test]
+fn measured_ring_delegate_requires_zero_output_ring_data() {
+    let fixture = Fixture::new();
+    let delegate = Keypair::new();
+    for (setup, measured) in [(Setup::AnonymousMeasured, true), (Setup::Anonymous, false)] {
+        let mut ring = Ring::new(setup);
+        let admin = ring.holder(RingRole::Admin);
+        ring.send(
+            set_delegate(&admin.pubkey(), &delegate.pubkey()),
+            &[&admin, &delegate],
+        )
+        .unwrap();
+        let mut data = fixture.transfer(RingRail::AnonymousDelegate, 2, 2, false);
+        reaches_verification(delegate_move(
+            &mut ring,
+            &delegate,
+            &data,
+            data.encode().unwrap(),
+        ));
+        fixture.publish_ring_data(&mut data);
+        let sent = delegate_move(&mut ring, &delegate, &data, data.encode().unwrap());
+        if measured {
+            refused(sent, CustomRingError::FlagNotAllowed);
+        } else {
+            reaches_verification(sent);
+        }
+    }
 }
 
 #[test]

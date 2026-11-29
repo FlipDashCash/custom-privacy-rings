@@ -2,8 +2,9 @@
 
 use bytemuck::Zeroable;
 use custom_ring_interface::{
-    tag, CoSignScope, CustomRingError, CustomRingMergeIxData, RootRead, SealedMergeRecord,
-    MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN, RING_MERGE_PAYER_INDEX, RING_MERGE_RING_CONFIG_INDEX,
+    actual_output::MEASURED_NOTE_RING_DATA_HASH, tag, CoSignScope, CustomRingError,
+    CustomRingMergeIxData, RootRead, SealedMergeRecord, MERGE_ENVELOPE_LEN, MERGE_RECORD_LEN,
+    RING_MERGE_PAYER_INDEX, RING_MERGE_RING_CONFIG_INDEX,
 };
 use solana_address::Address;
 use solana_bn254::compression::prelude::alt_bn128_g2_compress_be;
@@ -129,6 +130,27 @@ fn an_anonymous_ring_merge_may_carry_ring_data() {
     let mut ring = Ring::new(Setup::Anonymous);
     let instruction = ring_merge(&ring);
     reaches_verification(ring.send(instruction, &[]));
+}
+
+#[test]
+fn merge_reserves_the_exact_marker_only_on_a_measured_ring() {
+    let mut data = merge_data();
+    data.output_ring_data_hash = MEASURED_NOTE_RING_DATA_HASH;
+    let mut ordinary = Ring::new(Setup::Anonymous);
+    let instruction = merge_instruction(&ordinary, &data);
+    reaches_verification(ordinary.send(instruction, &[]));
+
+    let mut measured = Ring::new(Setup::AnonymousMeasured);
+    let instruction = merge_instruction(&measured, &data);
+    refused(
+        measured.send(instruction, &[]),
+        CustomRingError::InvalidInstructionData,
+    );
+    for hash in [[0; 32], [8; 32]] {
+        data.output_ring_data_hash = hash;
+        let instruction = merge_instruction(&measured, &data);
+        reaches_verification(measured.send(instruction, &[]));
+    }
 }
 
 #[test]

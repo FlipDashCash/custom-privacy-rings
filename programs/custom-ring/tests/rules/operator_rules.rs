@@ -499,24 +499,26 @@ fn a_rule_over_a_member_written_list_is_refused() {
 
 #[test]
 fn policy_writes_need_a_policy_ring_and_a_foreign_curator() {
-    let mut audit_only = uninitialized(Setup::AuditOnly);
-    let table_on_audit_only = InitializeIxData {
-        kind: RingKind::AuditOnly,
-        ..policy_config(&audit_only)
-    };
-    refused(
-        upgrade_initialize(&mut audit_only, table_on_audit_only),
-        CustomRingError::PolicyOnAuditOnlyRing,
-    );
-    let mut audit_only = Ring::new(Setup::AuditOnly);
-    let policy = audit_only.roles.policy.pubkey();
-    refused(
-        audit_only.role_send(
-            RingRole::Policy,
-            rules_write(&policy, allow_list_table(Vec::new())),
-        ),
-        CustomRingError::PolicyNotSet,
-    );
+    for setup in [Setup::AuditOnly, Setup::AnonymousMeasured] {
+        let mut audit_only = uninitialized(setup);
+        let table_on_audit_only = InitializeIxData {
+            kind: setup.kind(),
+            ..policy_config(&audit_only)
+        };
+        refused(
+            upgrade_initialize(&mut audit_only, table_on_audit_only),
+            CustomRingError::PolicyOnAuditOnlyRing,
+        );
+        let mut audit_only = Ring::new(setup);
+        let policy = audit_only.roles.policy.pubkey();
+        refused(
+            audit_only.role_send(
+                RingRole::Policy,
+                rules_write(&policy, allow_list_table(Vec::new())),
+            ),
+            CustomRingError::PolicyNotSet,
+        );
+    }
 
     let mut ring = Ring::new(Setup::Policy);
     let policy = ring.roles.policy.pubkey();
@@ -971,17 +973,22 @@ fn each_ring_kind_fixes_its_policy_flag_and_mode() {
         (Setup::Policy, true, RingMode::Confidential),
         (Setup::Anonymous, false, RingMode::Anonymous),
         (Setup::AnonymousPolicy, true, RingMode::Anonymous),
+        (Setup::AnonymousMeasured, false, RingMode::Anonymous),
     ] {
         let account: RingPolicy = Ring::new(setup).read(&policy_pda());
         assert_eq!(
             (account.has_policy(), account.mode()),
             (has_policy, Ok(mode))
         );
+        assert_eq!(
+            account.measured_deposits_enabled(),
+            matches!(setup, Setup::AnonymousMeasured)
+        );
     }
     let mut ring = uninitialized(Setup::AuditOnly);
     let authority = ring.authority.pubkey();
     let mut unknown = initialize(&ring, &authority, audit_only_config(&ring));
-    unknown.data[1 + TAGGED_X25519_KEY_LEN] = 4;
+    unknown.data[1 + TAGGED_X25519_KEY_LEN] = 5;
     refused(
         upgrade_send(&mut ring, unknown),
         CustomRingError::InvalidInstructionData,
@@ -1254,7 +1261,7 @@ fn only_the_pauser_pauses_through_the_ring_pda_and_the_pool() {
 fn a_ring_with_an_unknown_mode_reads_as_invalid() {
     let mut ring = Ring::new(Setup::AuditOnly);
     let mut account: RingPolicy = ring.read(&policy_pda());
-    account.mode = 3;
+    account.mode = 4;
     ring.write(&policy_pda(), &account);
     let policy = ring.roles.policy.pubkey();
     let rules = rules_write(&policy, allow_list_table(Vec::new()));
