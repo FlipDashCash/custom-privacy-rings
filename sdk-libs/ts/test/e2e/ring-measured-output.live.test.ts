@@ -101,6 +101,8 @@ interface Fixture extends Endpoints {
   readonly kmsUrl: string;
   readonly switchCommand: string;
   readonly independentNetworkFile: string;
+  readonly nativeToTsOwnerFile?: string;
+  readonly nativeIssuanceEvidenceFile?: string;
 }
 
 function loopback(value: string): string {
@@ -279,6 +281,21 @@ function ledger(actor: Actor, ring: Address) {
   return AnonymousWallet.create(actor.wallet, history);
 }
 
+interface NativeIssuanceEvidence {
+  readonly genesisHash: string;
+  readonly ringProgram: string;
+  readonly holder: string;
+  readonly deposits: readonly {
+    readonly asset: string;
+    readonly mint: string;
+    readonly amount: string;
+    readonly settlementSignature: Signature;
+    readonly slot: string;
+    readonly measuredCommitment: string;
+    readonly spendNullifier: string;
+  }[];
+}
+
 interface HolderDeposit {
   readonly asset: Asset;
   readonly amount: bigint;
@@ -409,8 +426,108 @@ async function checkMeasuredHistory(
         .filter((entry) => entry.asset.mint === asset.mint && entry.zeroKey)
         .reduce((sum, entry) => sum + entry.amount, 0n),
     );
-    return { ...deposit, commitment: hash, nullifierPk };
+    return { ...deposit, commitment: hash, nullifierPk, nullifier };
   });
+}
+
+async function checkRustIssuance(
+  fixture: Fixture,
+  client: CustomRingClient,
+  ringProgramId: Address,
+  assets: readonly Asset[],
+) {
+  const { nativeToTsOwnerFile, nativeIssuanceEvidenceFile } = fixture;
+  if (nativeToTsOwnerFile === undefined && nativeIssuanceEvidenceFile === undefined) return;
+  if (nativeToTsOwnerFile === undefined || nativeIssuanceEvidenceFile === undefined)
+    throw new Error("Rust issuance requires both the original holder and public evidence files");
+
+  const holder = await fixtureActor(client, nativeToTsOwnerFile);
+  const evidence = await readJson<NativeIssuanceEvidence>(nativeIssuanceEvidenceFile);
+  expect(evidence.genesisHash).toBe(fixture.genesisHash);
+  expect(evidence.ringProgram).toBe(ringProgramId);
+  expect(evidence.holder).toBe(holder.signer.address);
+  expect(evidence.deposits.map(({ asset }) => asset)).toEqual(assets.map(({ name }) => name));
+
+  const deposits: HolderDeposit[] = evidence.deposits.map((receipt, index) => {
+    const asset = assets[index];
+    if (asset === undefined) throw new Error("unexpected native fixture asset");
+    expect(receipt.mint).toBe(asset.mint);
+    return {
+      asset,
+      amount: BigInt(receipt.amount),
+      zeroKey: false,
+      signature: receipt.settlementSignature,
+      slot: BigInt(receipt.slot),
+    };
+  });
+  const history = await checkMeasuredHistory(client, holder, ringProgramId, deposits);
+  for (const [index, note] of history.entries()) {
+    const receipt = evidence.deposits[index];
+    expect(Buffer.from(note.commitment).toString("hex")).toBe(receipt?.measuredCommitment);
+    expect(Buffer.from(note.nullifier).toString("hex")).toBe(receipt?.spendNullifier);
+  }
+  return { holder, deposits, history };
+}
+
+async function exitRustIssuance(
+  client: CustomRingClient,
+  ringProgramId: Address,
+  feePayer: TransactionPartialSigner,
+  recipient: Address,
+  original: NonNullable<Awaited<ReturnType<typeof checkRustIssuance>>>,
+) {
+  const { holder, deposits, history } = original;
+  expect(await checkMeasuredHistory(client, holder, ringProgramId, deposits)).toEqual(history);
+  const recovered = freshWallet(client, holder);
+  const document = ledger(recovered, ringProgramId);
+  await scan(client, recovered, document);
+  for (const { asset, amount } of deposits) {
+    const tokenProgram = asset.tokenProgram;
+    const [vault, destination] =
+      tokenProgram === undefined
+        ? [SOL_INTERFACE, recipient]
+        : await Promise.all([
+            splInterfaceWithBump(asset.mint).then(([address]) => address),
+            associatedTokenAddress(recipient, asset.mint, tokenProgram),
+          ]);
+    const vaultBefore = await balance(client, vault, asset);
+    const destinationBefore =
+      (await account(client, destination)) === null
+        ? 0n
+        : await balance(client, destination, asset);
+    const withdrawal = await createRingWithdrawalSubmission({
+      client,
+      ringProgramId,
+      wallet: recovered.wallet,
+      keys: ringKeys(recovered),
+      feePayer: feePayer.address,
+      recipient,
+      amount,
+      asset: asset.mint,
+      ...(tokenProgram === undefined ? {} : { splTokenProgram: tokenProgram }),
+      anonymous: {
+        signer: messageSignerSpendSigner(recovered.signer),
+        reply: null,
+        ...(tokenProgram === undefined ? {} : { exitTokenOwner: recipient }),
+      },
+    });
+    const { signature } = await settle(withdrawal, client, [feePayer]);
+    const chain = await finalized(client, signature);
+    expect(chain.meta.err).toBeNull();
+    expect(chain.transaction.message.accountKeys).not.toContain(holder.signer.address);
+    expect(vaultBefore - (await balance(client, vault, asset))).toBe(amount);
+    expect((await balance(client, destination, asset)) - destinationBefore).toBe(amount);
+    const cold = freshWallet(client, holder);
+    await scan(client, cold, ledger(cold, ringProgramId));
+    expect(hold(cold, ringProgramId, asset)).toBe(0n);
+    await scan(client, recovered, document);
+    metric("Rust issuance TypeScript independent exit", {
+      asset: asset.name,
+      signature,
+      slot: String(chain.slot),
+      amount: String(amount),
+    });
+  }
 }
 
 async function checkRingRpcHistory(
@@ -883,6 +1000,15 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
     prepareRingSpp.mockRestore();
     prepareReservation.mockRestore();
 
+    const [classicAsset, metadataAsset, zeroFeeAsset] = tokens;
+    if (classicAsset === undefined || metadataAsset === undefined || zeroFeeAsset === undefined)
+      throw new Error("missing cross-client fixture assets");
+    const native = await checkRustIssuance(fixture, client, ringProgramId, [
+      sol,
+      classicAsset,
+      metadataAsset,
+      zeroFeeAsset,
+    ]);
     const rustRecipient = await keyedRecipient(rustOwner, ringProgramId);
     const rustSolAmount = 4_100_000n;
     const rustDeposits = [
@@ -892,8 +1018,18 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
         zeroKey: false,
       }),
       await seedHolderDeposit(client, ringProgramId, payer, rustRecipient, {
-        asset: { name: "classic SPL", mint: address(classic), tokenProgram: SPL_TOKEN_PROGRAM_ID },
+        asset: classicAsset,
         amount: 2_300n,
+        zeroKey: false,
+      }),
+      await seedHolderDeposit(client, ringProgramId, payer, rustRecipient, {
+        asset: metadataAsset,
+        amount: 2_600n,
+        zeroKey: false,
+      }),
+      await seedHolderDeposit(client, ringProgramId, payer, rustRecipient, {
+        asset: zeroFeeAsset,
+        amount: 2_900n,
         zeroKey: false,
       }),
       await seedHolderDeposit(
@@ -952,6 +1088,8 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
     await enroll({ owner: rustOwner, ring: { client, ringProgramId, ringRpc } });
     const rpcDeposits = await checkMeasuredHistory(client, rustOwner, ringProgramId, rustDeposits);
     await checkRingRpcHistory(fixture, ringRpc, rustOwner, ringProgramId, rpcDeposits);
+    if (native !== undefined)
+      await checkRingRpcHistory(fixture, ringRpc, native.holder, ringProgramId, native.history);
     await promisify(execFile)(fixture.switchCommand);
     for (const service of fixture.closedServices)
       await expect(
@@ -972,6 +1110,8 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       },
       originReads,
     );
+    if (native !== undefined)
+      await exitRustIssuance(independent, ringProgramId, exitPayer, exitRecipient.address, native);
     const independentDeposits = await checkMeasuredHistory(
       independent,
       rustOwner,
@@ -1156,5 +1296,5 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
         });
       }
     }
-  }, 900_000);
+  }, 1_200_000);
 });

@@ -27,7 +27,7 @@ use spr_client::{
     compile_message, fetch_spl_asset_registrations, sign_transaction, AsyncProverClient,
     AsyncSprClient, Blocking, ComputeBudgetConfig, IndexerRpcConfig, Rpc, SolanaRpc, SprIndexer,
 };
-use spr_interface::{pda, SOL_INTERFACE, ZERO_NULLIFIER_PUBKEY};
+use spr_interface::{pda, SOL_INTERFACE, SPL_TOKEN_2022_PROGRAM_ID, ZERO_NULLIFIER_PUBKEY};
 use spr_keypair::{NullifierKey, ShieldedKeypair, SigningKey};
 use spr_program::instruction::{
     CreateAssociatedTokenAccount, TransactInterfaceTransferAccounts, TransactSolTransferAccounts,
@@ -53,6 +53,7 @@ struct Fixture {
     asset_file: PathBuf,
     rust_owner_file: PathBuf,
     payer_file: PathBuf,
+    exit_payer_file: Option<PathBuf>,
     independent_network_file: PathBuf,
 }
 
@@ -125,9 +126,23 @@ fn spl_recovery_and_withdrawal() -> Result<()> {
     recover_and_withdraw(FixtureAsset::ClassicSpl)
 }
 
+#[test]
+#[ignore = "requires the fresh measured TS fixture and independently replayed Localnet providers"]
+fn token_2022_metadata_recovery_and_withdrawal() -> Result<()> {
+    recover_and_withdraw(FixtureAsset::Token2022Metadata)
+}
+
+#[test]
+#[ignore = "requires the fresh measured TS fixture and independently replayed Localnet providers"]
+fn token_2022_zero_fee_recovery_and_withdrawal() -> Result<()> {
+    recover_and_withdraw(FixtureAsset::Token2022ZeroFee)
+}
+
 enum FixtureAsset {
     Sol,
     ClassicSpl,
+    Token2022Metadata,
+    Token2022ZeroFee,
 }
 
 fn recover_and_withdraw(fixture_asset: FixtureAsset) -> Result<()> {
@@ -144,14 +159,23 @@ fn recover_and_withdraw(fixture_asset: FixtureAsset) -> Result<()> {
         rpc.client().get_genesis_hash()?.to_string(),
         fixture.genesis_hash
     );
-    let mint: Address =
-        serde_json::from_slice::<serde_json::Value>(&fs::read(fixture.asset_file)?)?["classic"]
+    let mints = serde_json::from_slice::<serde_json::Value>(&fs::read(fixture.asset_file)?)?;
+    let token_2022 = Address::new_from_array(SPL_TOKEN_2022_PROGRAM_ID);
+    let mint = |name: &str| -> Result<Address> {
+        Ok(mints[name]
             .as_str()
-            .ok_or("missing classic mint")?
-            .parse()?;
+            .ok_or("missing fixture mint")?
+            .parse()?)
+    };
+    let (asset, amount, token_program) = match fixture_asset {
+        FixtureAsset::Sol => (SOL_MINT, 4_100_000, None),
+        FixtureAsset::ClassicSpl => (mint("classic")?, 2_300, Some(pda::spl_token_program_id())),
+        FixtureAsset::Token2022Metadata => (mint("metadata")?, 2_600, Some(token_2022)),
+        FixtureAsset::Token2022ZeroFee => (mint("zeroFee")?, 2_900, Some(token_2022)),
+    };
     let ring = CustomRing::new(fixture.ring_program.parse()?);
     let holder = keypair(fixture.rust_owner_file)?;
-    let payer = keypair(fixture.payer_file)?;
+    let payer = keypair(fixture.exit_payer_file.unwrap_or(fixture.payer_file))?;
     let recipient = ShieldedKeypair::new_ed25519()?.pubkey();
     assert_ne!(holder.pubkey(), payer.pubkey());
     assert_ne!(holder.pubkey(), recipient);
@@ -194,10 +218,6 @@ fn recover_and_withdraw(fixture_asset: FixtureAsset) -> Result<()> {
     assert_eq!(wallet.balances()[&SOL_MINT].exposed_if_spent, 2_432_198);
     let member = Member::from_bytes(holder.signing_pubkey().owner_proof_input_hash()?)?;
     let salt = holder.list_salt(&ring.program_id())?;
-    let (asset, amount) = match fixture_asset {
-        FixtureAsset::Sol => (SOL_MINT, 4_100_000),
-        FixtureAsset::ClassicSpl => (mint, 2_300),
-    };
     let note = wallet
         .funding_notes()
         .find(|note| {
@@ -214,19 +234,11 @@ fn recover_and_withdraw(fixture_asset: FixtureAsset) -> Result<()> {
         ring.program_id(),
     )?
     .with_output_tree_id(note.tree_id)?;
-    let (vault, destination, settlement) = if asset == SOL_MINT {
-        transaction.withdraw_sol(amount, recipient)?;
-        (
-            Address::new_from_array(SOL_INTERFACE),
-            recipient,
-            TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts { recipient }),
-        )
-    } else {
-        let token_program = pda::spl_token_program_id();
+    let (vault, destination, settlement) = if let Some(token_program) = token_program {
         let ata = CreateAssociatedTokenAccount {
             payer: payer.pubkey(),
             owner: recipient,
-            mint,
+            mint: asset,
             token_program,
         };
         let (blockhash, _) = rpc
@@ -246,11 +258,18 @@ fn recover_and_withdraw(fixture_asset: FixtureAsset) -> Result<()> {
             vault,
             ata.address(),
             TransactInterfaceTransferAccounts::SplWithdrawal(TransactSplWithdrawalAccounts {
-                mint,
+                mint: asset,
                 spl_interface: vault,
                 user_token_account: ata.address(),
                 token_program,
             }),
+        )
+    } else {
+        transaction.withdraw_sol(amount, recipient)?;
+        (
+            Address::new_from_array(SOL_INTERFACE),
+            recipient,
+            TransactInterfaceTransferAccounts::Sol(TransactSolTransferAccounts { recipient }),
         )
     };
     let balance = |account: &Address| -> Result<u64> {
