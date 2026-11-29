@@ -15,6 +15,8 @@ mod co_signer;
 mod delegate_source;
 #[path = "operations/deposit.rs"]
 mod deposit;
+#[path = "operations/actual_output.rs"]
+mod actual_output;
 #[path = "operations/enrollment.rs"]
 pub mod enrollment;
 #[path = "operations/vault_enrollment.rs"]
@@ -68,6 +70,10 @@ pub use spr_program::instruction::{DepositAsset, DepositSplAccounts};
 
 pub use crate::prover::secret_json_body;
 pub use crate::{
+    actual_output::{
+        build_settle_actual_output_instruction, prepare_actual_output_descriptor,
+        ActualOutputDescriptor, ActualOutputDescriptorParams, ActualOutputSettlementParams,
+    },
     account::{
         CustomRing, CustomRingCoSigner, CustomRingConfig, PinnedPolicy, RingRegistration,
         RingStatus,
