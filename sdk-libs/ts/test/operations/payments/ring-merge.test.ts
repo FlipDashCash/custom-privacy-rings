@@ -124,6 +124,17 @@ const RING = address("9vyTbYGyh3cwxkAQpjjFQGXmdJP6p9B6YcQ5pNuXPNbh");
 const WIDEST_MERGE = 44;
 /** Pays every merge, the merge circuit refuses the owner as payer. */
 const RELAYER = address("3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3");
+const MEASURED_RING_DATA_HASH = Uint8Array.of(
+  ...new Uint8Array(24),
+  67,
+  82,
+  65,
+  68,
+  78,
+  79,
+  84,
+  69,
+) as Bytes32;
 function field(value: number): Bytes32 {
   const bytes = new Uint8Array(32);
   bytes[31] = value;
@@ -352,6 +363,7 @@ async function ringMergeParams({
   proofDataSource,
   anonymous = true,
   mode = anonymous ? "anonymous" : "confidential",
+  measuredDepositEnabled = false,
   enrolled = "own",
   rows = ownerRows(enrolled),
 }: Readonly<{
@@ -361,6 +373,7 @@ async function ringMergeParams({
   proofDataSource: "client" | "prover";
   anonymous?: boolean;
   mode?: RingMode;
+  measuredDepositEnabled?: boolean;
   enrolled?: "own" | "foreign" | "none";
   /** Tracking rows of an owner other than the shared fixture owner. */
   rows?: readonly FixtureTrackingEntry[];
@@ -380,6 +393,7 @@ async function ringMergeParams({
               bump: policyBump,
               auditorPublicKey: mergeAuditor.publicKey().toBytes(),
               mode,
+              measuredDepositEnabled,
               records: RECORDS,
               tracking: TRACKING,
             }),
@@ -879,6 +893,40 @@ describe("ring merge", () => {
 });
 
 describe("anonymous ring merge", () => {
+  it("passes mixed conventional and measured inputs to the stock prover with a conventional output", async () => {
+    const wallet = ringWallet([3n, 5n], [field(0), MEASURED_RING_DATA_HASH]);
+    const local = LocalKeys.fromKeypair(owner, proofService());
+    const proveMerge = vi.fn<MergeAssembler["proveMerge"]>(async ({ prepared }) => {
+      const realInputs = prepared.inputs.filter((entry) => !entry.isDummy());
+      const assembly = assembleMergeWithProofs(
+        prepared,
+        spendProofs(realInputs),
+        treeAddress(7),
+        prepared.dummyNullifiers().map(nonInclusion),
+      );
+      expect(
+        assembly.proverInputs.inputs.slice(0, 2).map(({ circuit }) => circuit.ringDataHash),
+      ).toEqual([0n, 0x435241444e4f5445n]);
+      expect(assembly.proverInputs.outputRingDataHash).toBe(0n);
+      expect(prepared.output.amount).toBe(8n);
+      const data = provenMerge(prepared);
+      return { data, outputHash: data.outputUtxoHash };
+    });
+    try {
+      const params = await ringMergeParams({
+        proveMerge,
+        wallet,
+        keys: remote(local),
+        proofDataSource: "client",
+        measuredDepositEnabled: true,
+      });
+      await buildRingMergeTransaction(params);
+      expect(proveMerge).toHaveBeenCalledOnce();
+    } finally {
+      local.destroy();
+    }
+  });
+
   it("proves the sealed record at a remote key holder and ships it in the instruction", async () => {
     const wallet = ringWallet([3n, 5n]);
     const proveMerge = vi.fn<MergeAssembler["proveMerge"]>(async ({ prepared }) => {
