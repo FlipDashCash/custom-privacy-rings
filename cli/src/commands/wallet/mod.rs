@@ -9,12 +9,12 @@ use std::{
 
 use anyhow::{ensure, Context as _, Result};
 use solana_address::Address;
-use spr_client::{BlockingIndexer, BlockingRpc, IndexerRpcConfig, Rpc};
+use spr_client::{AsyncSolanaRpc, BlockingIndexer, BlockingRpc, IndexerRpcConfig, Rpc};
 use spr_keypair::X25519Pubkey;
 use spr_transaction::SpendableDecryptionResult;
 use zolana_ring_client::{
-    AnonymousError, AnonymousWallet, RecoveryStatus, RingWalletNotes, RingWalletSync,
-    RingWalletSynced, TransferTags, ViewingHistory,
+    AnonymousError, AnonymousWallet, FinalizedRpcOrigin, RecoveryStatus, RingWalletNotes,
+    RingWalletSync, RingWalletSynced, TransferTags, ViewingHistory,
 };
 use zolana_ring_keys::RotatingRingKeys;
 use zolana_ring_transaction::RingAssets;
@@ -158,6 +158,8 @@ impl WalletScan<'_> {
         let sync = RingWalletSync::new(self.keys, self.assets)
             .with_indexer_config(IndexerRpcConfig::at_slot(rpc.get_slot()?))
             .with_chain_assets(&chain_assets);
+        let origin_rpc = AsyncSolanaRpc::new(ctx.config.urls().rpc.clone());
+        let origin = FinalizedRpcOrigin::new(origin_rpc.client());
         ScanAt {
             sync: match watch {
                 Some(_) => sync.with_recovery_scan(),
@@ -166,10 +168,7 @@ impl WalletScan<'_> {
             store: &store,
             watch,
         }
-        .fetch(
-            &ctx.zolana,
-            &zolana_ring_client::FinalizedRpcOrigin::new(rpc.client().get_inner_client()),
-        )
+        .fetch(&ctx.zolana, &origin)
     }
 }
 

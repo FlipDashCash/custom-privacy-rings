@@ -10,6 +10,7 @@ use spr_transaction::{instructions::transact::canonical_shape, ShieldedTransacti
 use zolana_ring_client::{
     auditor_view_tag, confirmed_merge,
     history::{HistoryCursor, HistoryPosition, HistoryQuery, HistoryStream, PageEnd},
+    open_measured_deposit_for_auditor,
     rpc::{
         cursor_in_bounds, limit_in_bounds, utxo_hashes_in_bounds, Attestation, AuditedMergesPage,
         AuditedUtxosAttestation, AuditedUtxosPage, AuditorKeyStatement, AuthorityAuth,
@@ -1017,9 +1018,12 @@ impl<S: TransactionSource> AuditService<S> {
         bound: BoundTransaction<'_>,
         store: &AuditStore,
     ) -> Result<AuditedTransaction, AuditError> {
-        let mut audited =
+        let mut audited = if bound.origin.event.kind() == ConfirmedEventKind::MeasuredDeposit {
+            open_measured_deposit_for_auditor(bound.transaction, bound.origin, &self.auditor)?
+        } else {
             TransactionAudit::new(bound.transaction, bound.origin.audit_frame(bound.mode)?)
-                .run(&self.auditor)?;
+                .run(&self.auditor)?
+        };
         audited.resolve_owners(self.ring, |owner| store.registered_key(owner))?;
         Ok(audited)
     }

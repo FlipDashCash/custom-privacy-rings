@@ -51,6 +51,7 @@ zolana-ring-transaction = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+bs58 = { workspace = true }
 bytemuck = { workspace = true }
 reqwest = { workspace = true }
 sea-orm = { workspace = true }

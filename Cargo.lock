@@ -10896,6 +10896,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bs58",
  "bytemuck",
  "clap",
  "custom-ring-interface",
