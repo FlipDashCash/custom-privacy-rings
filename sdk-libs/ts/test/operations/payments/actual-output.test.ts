@@ -7,6 +7,7 @@ import {
   NO_UTXO_ROOT,
   SHIELDED_POOL_PROGRAM_ID,
   SPL_TOKEN_2022_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
   type Bytes32,
   type InterfaceTransfer,
   type TransactProof,
@@ -70,7 +71,17 @@ const proof: TransactProof = {
   b: new Uint8Array(128).fill(11) as TransactProof["b"],
   c: filled(12),
 };
+const funding = {
+  authority: randomAddress(),
+  reservationPayer: randomAddress(),
+};
+const tokenSource = {
+  sourceTokenAccount: randomAddress(),
+  tokenProgram: SPL_TOKEN_2022_PROGRAM_ID,
+};
 const descriptor: ActualOutputDescriptor = {
+  ...funding,
+  ...tokenSource,
   ringProgramId: randomAddress(),
   asset: randomAddress(),
   outputTree: TREE,
@@ -85,11 +96,9 @@ const descriptor: ActualOutputDescriptor = {
 };
 const request = {
   descriptor,
-  authority: randomAddress(),
-  reservationPayer: randomAddress(),
+  ...funding,
+  ...tokenSource,
   minimumOutput: (1n << 53n) + 3n,
-  sourceTokenAccount: randomAddress(),
-  tokenProgram: SPL_TOKEN_2022_PROGRAM_ID,
 };
 
 /** Synthetic Groth16 bytes exercise transport only. */
@@ -160,8 +169,9 @@ describe("runtime amount deposits", () => {
 
   it("rebuilds the Rust v5 SOL settlement from its PR45 amount-one recovery frame", async () => {
     const vector = rustVector("sol");
+    const { sourceTokenAccount: _source, tokenProgram: _program, ...solDescriptor } = descriptor;
     const instruction = await buildSettleActualOutputInstruction({
-      descriptor: { ...descriptor, ...vector.descriptor, asset: SOL_MINT },
+      descriptor: { ...solDescriptor, ...vector.descriptor, asset: SOL_MINT },
       authority: request.authority,
       reservationPayer: request.reservationPayer,
       minimumOutput: vector.minimumOutput,
@@ -296,6 +306,22 @@ describe("runtime amount deposits", () => {
     );
     expect(result).toEqual(descriptor.nativeReservation);
   });
+
+  it.each([
+    { authority: randomAddress() },
+    { reservationPayer: randomAddress() },
+    { sourceTokenAccount: randomAddress() },
+    { tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  ])(
+    "rejects a settlement that differs from the prepared funding accounts (%o)",
+    async (change) => {
+      await expect(
+        buildSettleActualOutputInstruction({ ...request, ...change }),
+      ).rejects.toMatchObject({
+        code: "RING_BUILD_DEPOSIT",
+      });
+    },
+  );
 
   it("rejects a zero minimum or inconsistent asset and reserve", async () => {
     for (const invalid of [

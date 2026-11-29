@@ -27,7 +27,11 @@ import {
 import { ShieldedAddress, X25519Keypair } from "@heliuslabs/spr/keypair";
 import { ownerUtxoHash, SOL_MINT } from "@heliuslabs/spr/transaction";
 import { getTransferSolInstruction } from "@solana-program/system";
-import { getTransferCheckedInstruction } from "@solana-program/token";
+import {
+  AuthorityType,
+  getSetAuthorityInstruction,
+  getTransferCheckedInstruction,
+} from "@solana-program/token";
 import {
   address,
   createKeyPairSignerFromBytes,
@@ -871,8 +875,14 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
         instruction: Instruction,
         signer: TransactionPartialSigner,
         expected?: unknown,
+        beforeSettlement: readonly Instruction[] = [],
       ) => {
-        const rejected = await land(client, payer, [funding, instruction], [signer]);
+        const rejected = await land(
+          client,
+          payer,
+          [funding, ...beforeSettlement, instruction],
+          [signer],
+        );
         expect(rejected.meta.err).not.toBeNull();
         if (expected !== undefined) expect(rejected.meta.err).toEqual(expected);
         expect(await state()).toEqual(initial);
@@ -910,18 +920,29 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
         expect(await account(client, invalidReservation.nullifierPda)).toBeNull();
       } else if (asset.mint === classic) {
         const outsider = await generateKeyPairSigner();
-        const wrongAuthority = await settlement(minimum, descriptor, outsider.address);
+        await expect(settlement(minimum, descriptor, outsider.address)).rejects.toMatchObject({
+          code: "RING_BUILD_DEPOSIT",
+        });
+        const correct = await settlement(minimum);
+        // A source owned at preparation can change owner before settlement.
+        const changeOwner = getSetAuthorityInstruction({
+          owned: tokenAccounts.execution,
+          owner: authority,
+          authorityType: AuthorityType.AccountOwner,
+          newAuthority: outsider.address,
+        });
         const authorityError = await rejection(
           "wrong token source authority",
-          wrongAuthority,
-          outsider,
+          correct,
+          authority,
+          undefined,
+          [changeOwner],
         );
         expect(
           authorityError.meta.logMessages?.some((line) =>
             line.startsWith(`Program ${SHIELDED_POOL_PROGRAM_ID} failed:`),
           ),
         ).toBe(true);
-        const correct = await settlement(minimum);
         const replaceAccount = (from: Address, to: Address): Instruction => ({
           ...correct,
           accounts:

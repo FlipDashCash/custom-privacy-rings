@@ -5,6 +5,7 @@ import { initializePoseidon } from "@heliuslabs/spr";
 import { ShieldedAddress, X25519Keypair } from "@heliuslabs/spr/keypair";
 import {
   addressBytes,
+  associatedTokenAddress,
   encodeRingDepositInstructionData,
   concatBytes,
   equalBytes,
@@ -107,6 +108,7 @@ async function fixture(
     measuredDepositEnabled?: boolean;
     ringDataHash?: Bytes32;
     recipientTag?: "request" | "bootstrap" | "none";
+    switchFundingWallet?: boolean;
   }> = {},
 ) {
   const {
@@ -146,12 +148,19 @@ async function fixture(
   }
   const address = original.address();
   if (recipientKey === "enrolled") ring.enroll(address);
+  const funder = {
+    address: ring.authority,
+    signTransactions: vi.fn(() => {
+      throw new Error("preparation must not sign");
+    }),
+  };
   const client = {
     ...ring.client,
     proofDataSource: "prover",
     proofService: PROOF_SERVICE,
     getLatestBlockhash: async () => BLOCKHASH,
     async proveTransact(inputs: SppProofInputs) {
+      if (options.switchFundingWallet) funder.address = randomAddress();
       const [address] = inputs.inputUtxos;
       if (address === undefined) throw new Error("missing reservation fixture input");
       return {
@@ -181,6 +190,7 @@ async function fixture(
     ringProgramId,
     asset,
     feePayer: ring.authority,
+    ...(options.switchFundingWallet ? { depositor: funder } : {}),
     recipient: {
       kind: "anonymousPayment",
       to: new RingPaymentRequest({
@@ -200,9 +210,6 @@ async function fixture(
         tag,
       }),
     },
-    ...(asset === SOL_MINT
-      ? {}
-      : { splTokenAccount: randomAddress(), splTokenProgram: SPL_TOKEN_PROGRAM_ID }),
   } as const;
   const deposit = await prepareActualOutputDescriptor(params).finally(() => original.destroy());
   const data = RingTransactData.parse(deposit.certificate.subarray(1), "anonymous");
@@ -283,20 +290,23 @@ async function fixture(
     data: base58.decode(event.finish()),
     stackHeight: 3,
   };
+  const sourceTokenAccount = await associatedTokenAddress(
+    ring.authority,
+    asset,
+    SPL_TOKEN_PROGRAM_ID,
+  );
   const settle = await buildSettleActualOutputInstruction({
     descriptor: deposit,
     authority: ring.authority,
     reservationPayer: ring.authority,
     minimumOutput: ACTUAL_AMOUNT,
-    ...(asset === SOL_MINT
-      ? {}
-      : { sourceTokenAccount: params.splTokenAccount!, tokenProgram: SPL_TOKEN_PROGRAM_ID }),
+    ...(asset === SOL_MINT ? {} : { sourceTokenAccount, tokenProgram: SPL_TOKEN_PROGRAM_ID }),
   });
   const sourcePrefix = [TREE, ring.authority, auth, SHIELDED_POOL_PROGRAM_ID];
   const [leg] = data.interfaceTransfers;
   const sourceAccounts =
     leg?.kind === "splDeposit"
-      ? [...sourcePrefix, SPL_TOKEN_PROGRAM_ID, asset, params.splTokenAccount!, randomAddress()]
+      ? [...sourcePrefix, SPL_TOKEN_PROGRAM_ID, asset, sourceTokenAccount, randomAddress()]
       : [...sourcePrefix, SYSTEM_PROGRAM, SOL_INTERFACE];
   const ringDeposit = encodeRingDepositInstructionData({
     assets: [
@@ -362,7 +372,7 @@ async function fixture(
       ],
     },
   };
-  return { row, slot, canonical, ring, data };
+  return { row, slot, canonical, ring, data, funder, deposit };
 }
 
 function recoveryClient(row: IndexedShieldedTransaction, canonical: unknown) {
@@ -411,6 +421,14 @@ function wallet(keys: LocalRingKeys, ring: IndexedShieldedTransaction) {
 }
 
 describe("canonical actual-output recovery", () => {
+  it("retains the original funder when the wallet switches accounts during proving", async () => {
+    const { ring, funder, deposit } = await fixture(SOL_MINT, "enrolled", {
+      switchFundingWallet: true,
+    });
+    expect(funder.address).not.toBe(ring.authority);
+    expect(deposit.authority).toBe(ring.authority);
+  });
+
   it("requires the immutable measured-deposit opt-in and its reserved event field", async () => {
     await expect(
       fixture(SOL_MINT, "enrolled", { measuredDepositEnabled: false }),

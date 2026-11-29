@@ -10,6 +10,7 @@ import {
   concatBytes,
   ringAuthAddress,
   splInterfaceWithBump,
+  signerAddress,
 } from "@heliuslabs/spr/internal";
 import {
   SHIELDED_POOL_PROGRAM_ID,
@@ -48,6 +49,10 @@ import {
 export interface ActualOutputDescriptor {
   readonly ringProgramId: Address;
   readonly asset: Address;
+  readonly authority: Address;
+  readonly reservationPayer: Address;
+  readonly sourceTokenAccount?: Address;
+  readonly tokenProgram?: Address;
   readonly outputTree: Address;
   readonly registries: readonly Address[];
   readonly ownerUtxoHash: Bytes32;
@@ -67,6 +72,8 @@ export async function prepareActualOutputDescriptor(
   },
   context?: RequestContext,
 ): Promise<ActualOutputDescriptor> {
+  const { feePayer, depositor = feePayer } = params;
+  const authority = signerAddress(depositor);
   const { to } = params.recipient;
   if (
     !(to instanceof RingPaymentRequest) ||
@@ -98,7 +105,10 @@ export async function prepareActualOutputDescriptor(
     )
       throw invalid();
   }
-  const prepared = await PreparedRingDeposit.prepare({ ...params, amount: 1n }, context);
+  const prepared = await PreparedRingDeposit.prepare(
+    { ...params, feePayer, depositor: authority, amount: 1n },
+    context,
+  );
   let privateTxBlinding: Bytes32 | undefined;
   try {
     const proven = await prepared.proveTransfer(params.client, context, {
@@ -111,7 +121,10 @@ export async function prepareActualOutputDescriptor(
       },
     });
     const { data, accounts } = proven;
+    const [funding] = accounts.deposits ?? [];
     if (
+      funding === undefined ||
+      accounts.deposits?.length !== 1 ||
       privateTxBlinding === undefined ||
       data.hasData ||
       data.ringData ||
@@ -147,7 +160,7 @@ export async function prepareActualOutputDescriptor(
       params.reservationClient ?? params.client,
       params.ringProgramId,
       outputCommitment,
-      params.feePayer,
+      accounts.payer,
       context,
     );
     const certificate = concatBytes(
@@ -157,6 +170,11 @@ export async function prepareActualOutputDescriptor(
     return Object.freeze({
       ringProgramId: params.ringProgramId,
       asset,
+      authority,
+      reservationPayer: accounts.payer,
+      ...(funding.kind === "spl"
+        ? { sourceTokenAccount: funding.sourceTokenAccount, tokenProgram: funding.tokenProgram }
+        : {}),
       outputTree: accounts.outputTree,
       registries: accounts.registries,
       ownerUtxoHash: outputCommitment,
@@ -187,8 +205,20 @@ export interface ActualOutputSettlementParams {
 export async function buildSettleActualOutputInstruction(
   params: ActualOutputSettlementParams,
 ): Promise<Instruction> {
-  const { descriptor, minimumOutput, keepLamports = 0n } = params;
+  const {
+    descriptor,
+    authority,
+    reservationPayer,
+    sourceTokenAccount,
+    tokenProgram,
+    minimumOutput,
+    keepLamports = 0n,
+  } = params;
   if (
+    authority !== descriptor.authority ||
+    reservationPayer !== descriptor.reservationPayer ||
+    sourceTokenAccount !== descriptor.sourceTokenAccount ||
+    tokenProgram !== descriptor.tokenProgram ||
     minimumOutput <= 0n ||
     keepLamports < 0n ||
     (descriptor.registries.length !== 1 && descriptor.registries.length !== 2)
@@ -209,24 +239,22 @@ export async function buildSettleActualOutputInstruction(
     .bytes(descriptor.zeroChangeOwnerUtxoHash, 32);
   const group = [];
   if (descriptor.asset === SOL_MINT) {
-    if (params.sourceTokenAccount !== undefined || params.tokenProgram !== undefined)
-      throw invalid();
+    if (sourceTokenAccount !== undefined || tokenProgram !== undefined) throw invalid();
     out.u8(0, "asset");
     group.push(meta(SYSTEM_PROGRAM, false, false), meta(SOL_INTERFACE, false, true));
   } else {
     if (
-      params.sourceTokenAccount === undefined ||
-      (params.tokenProgram !== SPL_TOKEN_PROGRAM_ID &&
-        params.tokenProgram !== SPL_TOKEN_2022_PROGRAM_ID) ||
+      sourceTokenAccount === undefined ||
+      (tokenProgram !== SPL_TOKEN_PROGRAM_ID && tokenProgram !== SPL_TOKEN_2022_PROGRAM_ID) ||
       keepLamports !== 0n
     )
       throw invalid();
     const [splInterface, bump] = await splInterfaceWithBump(descriptor.asset);
     out.u8(1, "asset").u8(bump, "splInterfaceBump");
     group.push(
-      meta(params.tokenProgram, false, false),
+      meta(tokenProgram, false, false),
       meta(descriptor.asset, false, false),
-      meta(params.sourceTokenAccount, false, true),
+      meta(sourceTokenAccount, false, true),
       meta(splInterface, false, true),
     );
   }
@@ -243,13 +271,13 @@ export async function buildSettleActualOutputInstruction(
     accounts: [
       meta(ring, false, false),
       ...descriptor.registries.map((address) => meta(address, false, false)),
-      meta(params.reservationPayer, true, true),
+      meta(reservationPayer, true, true),
       meta(SYSTEM_PROGRAM, false, false),
       meta(reservation.addressTree, false, true),
       meta(reservation.nullifierPda, false, true),
       meta(reservation.owner, false, false),
       meta(descriptor.outputTree, false, true),
-      meta(params.authority, true, true),
+      meta(authority, true, true),
       meta(ringAuth, false, false),
       meta(SHIELDED_POOL_PROGRAM_ID, false, false),
       ...group,
