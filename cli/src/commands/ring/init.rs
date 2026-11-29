@@ -41,6 +41,7 @@ struct ConfigCreation<'a> {
     auditor_pk: X25519Pubkey,
     policy: Option<&'a CompiledPolicy>,
     mode: ModeName,
+    kind: RingKind,
     existing: Option<&'a CustomRingConfig>,
 }
 
@@ -68,6 +69,16 @@ struct PolicyPin<'a> {
 }
 
 pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
+    let kind = match (ctx.config.mode, ctx.config.policy.is_some()) {
+        (ModeName::Confidential, false) => RingKind::AuditOnly,
+        (ModeName::Confidential, true) => RingKind::Policy,
+        (ModeName::Anonymous, false) => RingKind::Anonymous,
+        (ModeName::Anonymous, true) => RingKind::AnonymousPolicy,
+        (ModeName::AnonymousMeasured, false) => RingKind::AnonymousMeasured,
+        (ModeName::AnonymousMeasured, true) => {
+            bail!("anonymous-measured rings are audit-only")
+        }
+    };
     let key_file = ctx.expanded_path(&args.auditor_pubkey_file)?;
     let compile = |spec: &PolicySpec| spec.compile(ctx.config.target);
     let policy = ctx.config.policy.as_ref().map(compile).transpose()?;
@@ -128,6 +139,7 @@ pub fn run(ctx: &Context, args: InitArgs) -> Result<()> {
         auditor_pk,
         policy: policy.as_ref(),
         mode: ctx.config.mode,
+        kind,
         existing: existing.as_ref(),
     }
     .send(ctx)?;
@@ -184,7 +196,7 @@ impl ConfigCreation<'_> {
                 if config.has_policy { "a policy ring" } else { "audit-only" }
             );
             ensure!(
-                ModeName::of(config.mode) == self.mode,
+                ModeName::of(config.mode, config.account().measured_deposits_enabled()) == self.mode,
                 "ring.toml selects the {} mode, the deployed config has another, redeploy is not a mode change",
                 self.mode
             );
@@ -200,18 +212,12 @@ impl ConfigCreation<'_> {
                 ctx.fund(storage.address, fund::MIN_AUTHORITY_BALANCE)?;
             }
         }
-        let kind = match (self.mode, self.policy.is_some()) {
-            (ModeName::Confidential, false) => RingKind::AuditOnly,
-            (ModeName::Confidential, true) => RingKind::Policy,
-            (ModeName::Anonymous, false) => RingKind::Anonymous,
-            (ModeName::Anonymous, true) => RingKind::AnonymousPolicy,
-        };
         RingInitialization {
             deployer,
             policy_authority: self.policy_authority,
             roles,
             auditor_pk: self.auditor_pk,
-            kind,
+            kind: self.kind,
             policy: self.policy,
         }
         .send(ctx)?;

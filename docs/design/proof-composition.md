@@ -240,17 +240,24 @@ Tests sit under `prover/circuits/transfer` unless the entry names another path.
 - SPP's proof ties every input to that owner, asset and sum, and refuses a note with a data hash. No list, guard, cap or co-signer rule is proven.
 - The tests are `TestMergeRefusals`, `TestMergeRecordOffItsOpening`, `TestMergeRecordIsSealedToTheEnvelopesKey`, `TestMergeTrackingRow`, `TestMergeRefusesTheZeroKey`, `TestMergePayer` and `TestMergeRecordRebuildsTheOutput` in `prover/circuits`.
 
-### A deposit is a transfer that spends no note
+### An ordinary deposit is a transfer that spends no note
 
 - The frame sets `no_spend`, every SPP input is a dummy and a deposit leg funds the outputs. The program checks the funder's signature as on any public leg.
 - Each output opens to the auditor, holds its key to its owner's row and meets the payment rules, through the transfer sections above. No row is live, so no sender rule binds.
-- No ring instruction signs SPP's proofless ring deposit.
 - The test is `TestPublicDepositIntoTheRing` in `prover/circuits/transfer`.
+
+### Measured deposits
+
+- The Ring verifies the stock anonymous public-owner no-spend proof for a zero-SOL change and one recipient at amount one. It rebuilds both commitments for the output tree, verifies the sole public deposit leg and the private transaction hash, and checks the live audit-only configuration. The certificate's SPP spend proof is omitted. The Ring proof authenticates the synthetic commitments and sealed records. The conventional SPP proof is the component that would authenticate its normal output blinding derivation.
+- The Ring signs for a fixed PDA namespace and reserves the recipient owner UTXO commitment as an address in SPP's canonical address tree. The same commitment derives the same address across payers, assets, amounts and output trees. SPP's outputless reservation proof verifies the address and root context. The native address tree retains the reservation after Forester closes the temporary nullifier account.
+- Settlement measures the source balance after reservation and sends the effective amount, commitment and measured ring data hash to `ring_deposit` under the Ring authority. The SPP CPI checks asset policy, activation, signer authority and exact vault credit. A deposit failure rolls back reservation and transfer together. No other instruction authorizes this proofless deposit.
+- On an opted-in Ring, the stock transfer proof forces ordinary output ring data to zero with the published bit clear. The Ring rejects a merge whose proof binds the reserved hash as its output. This separates the measured and conventional commitments and therefore their spend nullifiers. Ordinary spends may consume either kind and issue conventional change.
+- The amount, source, reserve, minimum and expiry are settlement inputs. The Ring checks expiry against the clock. The certificate and address proofs do not authenticate that timestamp. Address uniqueness protects against replay.
 
 ## What no proof covers
 
 - The circuit constrains no payload, slot tag or reply, and no recipient key choice. `the_external_data_hash_binds_every_delivery_byte` in `sdk-libs/client/tests/transact.rs` pins the byte binding.
-- A reader rebuilds a commitment under its own keys, and that match is its only authentication. [Recipient delivery](audit-and-recovery.md#recipient-delivery) states what recovers a bad tag, a wrong key and a bad payload.
+- A reader rebuilds a commitment under its own keys. Tag-based sync checks finalized Solana origin, and measured recovery checks that origin on both discovery paths. [Recipient delivery](audit-and-recovery.md#recipient-delivery) states what recovers a bad tag, a wrong key and a bad payload.
 - A reader's coverage describes finalized history, and no proof backs it. [Reading through Ring RPC](audit-and-recovery.md#reading-through-ring-rpc) states what it claims.
 - A hidden owner's privacy rests on the conditions in [privacy](privacy.md). No constraint covers them.
 

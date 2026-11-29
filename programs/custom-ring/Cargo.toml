@@ -27,7 +27,14 @@ wincode = { workspace = true }
 spr-account-checks = { workspace = true }
 spr-hasher = { workspace = true }
 spr-interface = { workspace = true, features = ["borsh"] }
+spr-program = { workspace = true, features = ["compression"] }
+spr-tree = { workspace = true, features = ["account-view"] }
+spl-token-2022-interface = { workspace = true }
 zolana-ring-policy = { workspace = true }
+
+[dev-dependencies]
+spr-keypair = { workspace = true }
+spr-transaction = { workspace = true }
 
 [lints.rust.unexpected_cfgs]
 level = "allow"

@@ -42,6 +42,8 @@ macro_rules! instruction_tags {
 
 instruction_tags! {
     Transfer = TRANSFER: 55,
+    /// Settles the measured amount from a signing account into an anonymous audit-only ring.
+    SettleActualOutput = SETTLE_ACTUAL_OUTPUT: 67,
     Merge = MERGE: 57,
     UpdateAuthority = UPDATE_AUTHORITY: 6,
     SetPaused = SET_PAUSED: 11,
@@ -71,6 +73,8 @@ pub enum RingKind {
     Anonymous,
     #[wincode(tag = 3)]
     AnonymousPolicy,
+    #[wincode(tag = 4)]
+    AnonymousMeasured,
 }
 
 impl RingKind {
@@ -79,7 +83,10 @@ impl RingKind {
     }
 
     pub const fn anonymous(self) -> bool {
-        matches!(self, Self::Anonymous | Self::AnonymousPolicy)
+        matches!(
+            self,
+            Self::Anonymous | Self::AnonymousPolicy | Self::AnonymousMeasured
+        )
     }
 }
 

@@ -50,7 +50,7 @@ impl<'a, E: Copy> Bytes<'a, E> {
         T::get(&mut self.data).map_err(|_| self.short)
     }
 
-    pub const fn rest(self) -> &'a [u8] {
+    pub const fn rest(&self) -> &'a [u8] {
         self.data
     }
 }

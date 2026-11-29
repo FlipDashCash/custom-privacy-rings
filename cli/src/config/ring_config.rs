@@ -86,6 +86,7 @@ named_enum! {
         #[default]
         Confidential = "confidential",
         Anonymous = "anonymous",
+        AnonymousMeasured = "anonymous-measured",
     }
 }
 
@@ -154,9 +155,10 @@ zolana_ring_keys::redacted_debug!(Urls {
 });
 
 impl ModeName {
-    pub const fn of(mode: RingMode) -> Self {
+    pub const fn of(mode: RingMode, measured_deposits_enabled: bool) -> Self {
         match mode {
             RingMode::Confidential => Self::Confidential,
+            RingMode::Anonymous if measured_deposits_enabled => Self::AnonymousMeasured,
             RingMode::Anonymous => Self::Anonymous,
         }
     }
@@ -616,15 +618,18 @@ ring_rpc = "http://127.0.0.1:8785"
 
     #[test]
     fn an_anonymous_ring_records_its_mode() {
-        let text = format!("mode = \"anonymous\"\n{EXAMPLE}");
-        let config: RingConfig = toml::from_str(&text).expect("parse");
-        assert_eq!(config.mode, ModeName::of(RingMode::Anonymous));
-        let rendered = config.render().expect("render");
-        assert!(rendered.contains("mode = \"anonymous\""));
-        assert_eq!(
-            toml::from_str::<RingConfig>(&rendered).expect("reparse"),
-            config
-        );
+        for (name, measured) in [("anonymous", false), ("anonymous-measured", true)] {
+            let mode = format!("mode = \"{name}\"");
+            let text = format!("{mode}\n{EXAMPLE}");
+            let config: RingConfig = toml::from_str(&text).expect("parse");
+            assert_eq!(config.mode, ModeName::of(RingMode::Anonymous, measured));
+            let rendered = config.render().expect("render");
+            assert!(rendered.contains(&mode));
+            assert_eq!(
+                toml::from_str::<RingConfig>(&rendered).expect("reparse"),
+                config
+            );
+        }
         let refused = format!("mode = \"registry\"\n{EXAMPLE}");
         assert!(toml::from_str::<RingConfig>(&refused).is_err());
     }

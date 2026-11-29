@@ -10,7 +10,7 @@ pub const PROOF_UNITS: u32 = 1_400_000;
 
 pub const fn compute_unit_limit(tag: InstructionTag) -> u32 {
     match tag {
-        InstructionTag::Transfer => PROOF_UNITS,
+        InstructionTag::Transfer | InstructionTag::SettleActualOutput => PROOF_UNITS,
         InstructionTag::Merge => PROOF_UNITS,
         InstructionTag::UpdateAuthority => ACCOUNT_UNITS,
         InstructionTag::SetPaused => ACCOUNT_UNITS,

@@ -1,6 +1,6 @@
 # Audit and recovery
 
-The auditor holds one viewing key for the ring's life. Every operation proves a record per output, sealed to a recipient key the auditor reads. Payloads and non-exit tags stay outside every proof. [Spec](../spec.md)
+The auditor holds one viewing key for the ring's life. Transfers and merges prove a record per output, sealed to a recipient key the auditor reads. A measured deposit proves its recipient record at amount one and takes the settled amount from the authenticated SPP deposit event. Payloads and non-exit tags stay outside every proof. [Spec](../spec.md)
 
 ## Transfers
 
@@ -116,11 +116,18 @@ History-only calls do not preserve a wallet recovery session. A paused Rust `fet
 
 ## Deposits and merges
 
-- A deposit is a transfer that spends no note, and its outputs open through the auditor stream.
+- An ordinary deposit is a transfer that spends no note, and its outputs open through the auditor stream.
 - A merge seals one record of the output, followed by the seed, to the owner's viewing key. An envelope seals the ephemeral key and that viewing key to the auditor. The auditor opens the envelope, then the record, and rebuilds the published hash from it.
 - SPP's proof ties every merge input to that owner, asset and sum. The ring proof therefore opens no inputs, and one ring key serves every width.
 - SPP's merge publishes no auditor message, and no external data hash covers the record. The auditor reads both ciphertexts from the ring instruction, and the statement alone binds those bytes.
 - The merge's seed also classifies its padding nullifiers. Its real nullifiers mark inputs through the note index.
+
+### Measured deposits
+
+- The proofless SPP deposit event carries the settled amount, the reserved ring data hash and the `CRADNOTE` recovery body. The body names synthetic recipient slot 1 and restores the stock Ring frame with a zeroed SPP proof. The zero-SOL change slot produces no note.
+- Rust and TypeScript wallets open the recipient record with an existing viewing key. The auditor opens the same record through its certified envelope. Readers check the synthetic commitment and then rebuild the real note from the recipient opening and the event's amount, tree and measured ring data hash. A request-specific tag supports ordinary discovery. A full scan tries the body without relying on the tag.
+- An opened candidate must match the event at its global ordinal in a successful finalized Solana transaction. The direct `SettleActualOutput` call must authorize the native reservation and SPP `ring_deposit` event. Ring authority, slot, tree, leaf, tag, commitment, mint, amount and recovery bytes must agree. Readers reject other proofless events through the existing origin checks. The native address reservation creates no owner note.
+- Recovery requires canonical chain history and compatible indexer and prover access. It uses the holder's keys and the ordinary spend, merge or withdrawal path. The wallet commits its notes and discovery positions together after verification. Wallet recovery and withdrawal can run without Ring RPC or the auditor key while the ring permits exits.
 
 ## Reading through Ring RPC
 
