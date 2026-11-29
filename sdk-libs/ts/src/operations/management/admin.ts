@@ -62,6 +62,7 @@ export function ringComputeUnitLimit(tag: RingInstructionTag): number {
     case RingInstructionTag.updatePolicy:
       return POLICY_UNITS;
     case RingInstructionTag.transfer:
+    case RingInstructionTag.settleActualOutput:
     case RingInstructionTag.merge:
     case RingInstructionTag.authorityTransfer:
     case RingInstructionTag.enrollBatch:
@@ -72,13 +73,19 @@ export function ringComputeUnitLimit(tag: RingInstructionTag): number {
 }
 
 /** Rust `RingKind`, fixed for the ring's life. */
-export type RingKind = "auditOnly" | "policy" | "anonymous" | "anonymousPolicy";
+export type RingKind =
+  | "auditOnly"
+  | "policy"
+  | "anonymous"
+  | "anonymousPolicy"
+  | "anonymousMeasured";
 
 const RING_KIND_BYTES: Readonly<Record<RingKind, number>> = Object.freeze({
   auditOnly: 0,
   policy: 1,
   anonymous: 2,
   anonymousPolicy: 3,
+  anonymousMeasured: 4,
 });
 
 function ringKindByte(kind: RingKind): number {
