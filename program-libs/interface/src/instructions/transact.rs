@@ -648,6 +648,21 @@ pub struct TransferBinding<'a> {
 impl<'a> RingTransactData<'a> {
     /// Every length fixed by the flags, the shape and the counts, trailing bytes refused.
     pub fn parse(data: &'a [u8], rail: RingRail) -> Result<ParsedTransact<'a>, CustomRingError> {
+        Self::parse_spp_slot(data, rail, false).map(|(frame, _)| frame)
+    }
+
+    /// Read the measured certificate's frame without its unused SPP proof and name the omitted slot.
+    pub(crate) fn parse_certificate(
+        data: &'a [u8],
+    ) -> Result<(ParsedTransact<'a>, usize), CustomRingError> {
+        Self::parse_spp_slot(data, RingRail::Anonymous, true)
+    }
+
+    fn parse_spp_slot(
+        data: &'a [u8],
+        rail: RingRail,
+        omit_spp_proof: bool,
+    ) -> Result<(ParsedTransact<'a>, usize), CustomRingError> {
         let mut bytes = Bytes::new(data, CustomRingError::RingTransactLength);
         // 1. The flags and the header admit the rail's sections and name the key, every later length follows from them.
         let flags = TransactFlags(bytes.byte()?);
@@ -778,7 +793,16 @@ impl<'a> RingTransactData<'a> {
             RingRail::Delegate => RailAuthorization::Delegate,
             RingRail::AnonymousDelegate => RailAuthorization::AnonymousDelegate,
         };
-        let spp_proof = bytes.pod()?;
+        let spp_proof_offset = data.len() - bytes.rest().len();
+        let spp_proof = if omit_spp_proof {
+            &PlainGroth16Proof {
+                proof_a: [0; 32],
+                proof_b: [0; 64],
+                proof_c: [0; 32],
+            }
+        } else {
+            bytes.pod()?
+        };
         let nullifiers = bytes.pod_slice(usize::from(input_count))?;
         let input_trees = if flags.has(transact_flag::SECOND_TREE) {
             let second_inputs = bytes.bitmap(usize::from(input_count))?;
@@ -825,7 +849,7 @@ impl<'a> RingTransactData<'a> {
         // 9. The read fixed every flag, count and length, one payload width and SPP's leg rules remain.
         data.check_payload_width(stream.records)?;
         check_public_legs(&data.interface_transfers)?;
-        Ok(ParsedTransact { data, stream })
+        Ok((ParsedTransact { data, stream }, spp_proof_offset))
     }
 
     /// The gate of host-built data, `parse` implies each check.

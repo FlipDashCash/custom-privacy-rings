@@ -11,7 +11,9 @@
 //! The run relies on SPP for note membership, unspent nullifiers, value conservation, expiry, and the
 //! activation and pause of `RingConfig`. SPP's proof covers the expanded data through its external data hash.
 
-use custom_ring_interface::{InstructionTag, RingPolicy, RingRail, RingTransactData};
+use custom_ring_interface::{
+    CustomRingError, InstructionTag, RingPolicy, RingRail, RingTransactData,
+};
 use pinocchio::{
     error::ProgramError,
     sysvars::{clock::Clock, Sysvar},
@@ -40,6 +42,10 @@ pub fn process_transfer_ix(
         .split_first()
         .ok_or(ProgramError::InvalidInstructionData)?;
     let transfer = RingTransactData::parse(frame, rail)?;
+    // The proven record form forces ordinary output ring data to zero with this bit clear.
+    if ring.measured_deposits_enabled() && transfer.data().ring_data {
+        return Err(CustomRingError::FlagNotAllowed.into());
+    }
     // 3. Each account sits in the slot the statements and SPP read it from.
     let validated = TransactCheck {
         program_id,

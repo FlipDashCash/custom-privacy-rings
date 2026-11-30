@@ -27,9 +27,10 @@
 //! 4. The public slots fold legs and mints in SPP's order, over the settlement accounts SPP settles.
 //! 5. The ring statement binds the output hashes and the auditor message bytes, SPP's external data hash covers the same bytes.
 //!
-//! A ring deposit is a transfer that spends no note, its public leg funds the outputs. No ring path
-//! signs SPP's proofless `ring_deposit`. A merge pairs SPP's merge proof with a ring proof over the
-//! auditor's record, see `instructions/settlement/merge.rs`.
+//! An ordinary deposit is a transfer with no note inputs. A measured deposit instead verifies its
+//! recipient certificate, reserves the owner commitment, then signs SPP's `ring_deposit` for the
+//! measured balance. See `instructions/transfer/actual_output.rs`. A merge pairs SPP's merge
+//! proof with a ring proof over the auditor's record, see `instructions/settlement/merge.rs`.
 //!
 //! # Instruction data
 //!
@@ -85,6 +86,9 @@ pub fn process_instruction(
         InstructionTag::Initialize => process_initialize_ix(program_id, accounts, ix_data),
         InstructionTag::Transfer | InstructionTag::AuthorityTransfer => {
             process_transfer_ix(program_id, accounts, instruction_data, ix_tag)
+        }
+        InstructionTag::SettleActualOutput => {
+            process_actual_output_ix(program_id, accounts, ix_data)
         }
         // SPP proves that owner, asset, value and ring ownership stay unchanged.
         InstructionTag::Merge => process_merge_ix(program_id, accounts, ix_data),

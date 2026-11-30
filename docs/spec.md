@@ -146,7 +146,8 @@ The ring uses these SPP rails:
 2. **Confidential in-proof rail:** the owner signs inside the proof of SPP's anonymous rail, and public co-owners can sign the transaction beside it. SPP hides the owner, and the ring statement publishes it as the sender.
 3. **Anonymous rail:** a hidden owner signs inside the SPP proof, with optional public co-owners who sign the transaction. Under the frame's `PUBLIC_OWNERS` flag no hidden owner exists, every live owner is a published signer, and SPP's confidential rail settles the frame.
 4. **Authority rail:** the ring PDA moves notes with no owner signature, for the delegate, on a confidential and on an anonymous ring.
-5. **Ring merge.** A deposit is a transfer on the signer rail, or under `PUBLIC_OWNERS` on an anonymous ring, that spends no note.
+5. **Ring merge.** An ordinary deposit is a transfer on the signer rail, or under `PUBLIC_OWNERS` on an anonymous ring, that spends no note.
+6. **Measured deposit.** A signing execution account funds a note at a balance read during settlement on an opted-in anonymous audit-only ring.
 
 An in-proof owner on ring transfers lets Ring RPC pay for and send a confidential transfer from one wallet signature. Zolana's own in-proof circuit serves default-ring transfers only, so the confidential in-proof rail proves on SPP's anonymous rail. Both confidential owner rails stay. [Owner rails](design/owner-rails.md)
 
@@ -288,7 +289,7 @@ The **Wallet** writes its own viewing flag and its wallet grants. The **Policy a
 
 ## 3. Deposit
 
-A deposit moves SOL or tokens from a wallet's public balance into up to 8 ring notes. The token and amounts are public. It is a transfer that spends no note, every SPP input a dummy, funded by a deposit leg.
+An ordinary deposit moves SOL or tokens from a wallet's public balance into up to 8 ring notes. The token and amounts are public. It is a transfer that spends no note, every SPP input a dummy, funded by a deposit leg.
 
 **Limit:** one deposit carries at most 3 distinct tokens, the public slots of a transfer key. The SDKs refuse a wider deposit before proving, and the wallet splits it.
 
@@ -308,7 +309,21 @@ A deposit moves SOL or tokens from a wallet's public balance into up to 8 ring n
 
 Without Ring RPC the **Wallet** reads the records itself, generates the transfer proof, and pays for and submits the deposit.
 
-On every ring each note's record names its owner key, and the transfer proof binds that key to the note's owner commitment. No ring instruction signs SPP's proofless ring deposit.
+Each ordinary deposit uses a transfer proof and SPP's proof. The record names the owner key, and the transfer proof binds it to the note's owner commitment.
+
+### Measured deposit (format 6)
+
+A caller can compose an instruction that delivers SOL or supported tokens to an execution account with `SettleActualOutput` in the same transaction. The source authority may be an ordinary signer or a program PDA signed through CPI. The reservation payer signs and funds the native address reservation and may differ from the source authority. The Solana transaction fee payer pays network fees; it is a separate role and may differ from the reservation payer. The Ring reads the live source balance, retains the declared SOL reserve where applicable, and deposits the remainder if it meets the certified minimum. SPP checks that its vault receives exactly the measured amount. A failed preceding instruction, reservation or deposit reverts the entire transaction.
+
+Qualified asset profiles are SOL, classic SPL, Token-2022 metadata (`--enable-metadata`) and Token-2022 transfer-fee configurations with zero effective fee in both schedules. Positive effective transfer fees are unsupported because stock SPP requires exact vault credit. Other Token-2022 extensions and combinations remain unqualified.
+
+The deployment chooses `AnonymousMeasured` at initialization. Settlement requires the audit-only rail, no co-signer classes and either no own records registry or its live, never-written empty root. A stock no-spend anonymous public-owner transfer frame certifies a synthetic amount-one recipient and auditor opening. Its unused 128-byte SPP proof field is omitted from the settlement wire and restored for recovery. A separate stock SPP proof reserves an address derived from the recipient's owner UTXO commitment in SPP's canonical address tree.
+
+Format 6 authenticates a fixed 278-byte `CRAD_MEASURED_INTENT_V6` statement through the certificate's AddressChain. The statement binds the Ring program ID, execution authority, SOL source or token account, asset kind, mint and token program, output tree, reservation payer, minimum output, retained SOL lamports and expiration Unix timestamp. The Ring reconstructs these fields from the actual instruction accounts and data, verifies the statement hash against the certificate, and checks expiration against the clock. The actual output amount remains dynamic and is measured only at settlement. The certificate does not authorize arbitrary preceding application or venue instructions.
+
+After certificate and reservation checks, the Ring authorizes SPP's proofless `ring_deposit` CPI for one note under the measured ring data hash. Ordinary transfers, deposits and delegate operations cannot issue that hash on a measured ring. A merge may spend a measured note but cannot issue the measured hash. The native reservation is intended to prevent reissuance of the owner commitment; post-Forester replay qualification remains a separate security review gate.
+
+An application that signs with a PDA must independently bind user intent to its preceding program and accounts, input cap, minimum output, source balance isolation and residual return policy. The Ring certificate authenticates settlement fields, not the application's transaction or position rights. Recipients recover measured notes with their existing keys and compatible Solana history, indexer and proving infrastructure. Spending also requires the holder key to be enrolled under the Ring policy; an unenrolled holder needs the configured enrollment writer through a compatible Ring RPC before exit. Request-specific tags support ordinary discovery; a full scan can recover a finalized note without a tag. The source, asset, measured amount and timing remain public. New settlements use format 6; recovery readers also decode finalized format-5 settlements issued by earlier Rings with the original holder keys and compatible canonical-history infrastructure, subject to the Ring's live exit policy. Authentic historical Localnet issuance and independent recovery were qualified for SOL, classic SPL, Token-2022 metadata and zero-effective-fee Token-2022; Rust also completed full withdrawals for all four profiles. [Proof composition](design/proof-composition.md#measured-deposits) · [Audit and recovery](design/audit-and-recovery.md#measured-deposits)
 
 ## 4. Transfer
 
@@ -456,12 +471,13 @@ The **Ring Program** checks only the required co-signer signature, never the lim
 5. `SetCoSigner`: creates a co-signer account or changes its scope. The co-signer admin and the payer sign.
 6. `ClearCoSigner`: closes a co-signer account to a rent recipient. The co-signer admin signs.
 7. `SetDelegate`: sets the delegate once. It changes no mode and needs no policy. The admin and the delegate sign.
-8. Tag 58 is unassigned. A deposit is a `Transfer` that spends no note.
+8. Tag 58 is unassigned. An ordinary deposit is a `Transfer` that spends no note.
 9. `Transfer`: verifies the one ring proof before SPP CPI. Its statement carries the audit, the tracking root and the policy section under the ring's written policy hash. It also carries `approval_mask` under the thresholds of the ring's own records. The payer signs. On the signer rail each input owner also signs. On the in-proof rail the owner the frame names signs inside the SPP proof, and each other owner of the run signs the transaction. The proof holds every input to one of them. On the anonymous rail each public co-owner signs. Each co-signer the demanded classes need and each deposit leg's funder also sign. A program owner's PDA signs through its program's CPI. A co-signer pair that names `[co_signer_record, instructions_sysvar]` reads an `ApproveTransfer` of that record in place of the signature.
 10. `AuthorityTransfer`: as `Transfer` on the authority rail, on a confidential or an anonymous ring. It reads no policy root, sets no approval bit, demands no co-signer and takes no deposit leg. The delegate and the payer sign. A signer other than the ring's delegate names a Token-2022 mint whose permanent delegate it is, and the proof holds every note to that mint.
 11. `Merge`: verifies the ring merge proof before SPP CPI. Its statement carries the output hash, the first nullifier, the ring id, the auditor and ephemeral keys and the sealed envelope and record. It also carries the payer, the tracking root and SPP's output ciphertext. The payer signs. No co-signer signs.
 12. `ApproveTransfer`: tag 65, accounts `[ring, co_signer_record, co_signer]`. It approves the `Transfer` call of one position and digest, counts no calls and writes nothing. Its data names the top-level position of the instruction that makes the call, and the SHA-256 digest of the call's program id, data and ordered accounts. The program refuses it below the top level. The record's co-signer signs.
 13. `EnrollBatch`: tag 66, accounts `[writer, ring, ring_auth, tracking_registry, owner_authorization, storage_program]`. It forwards its data unchanged to the Storage program's `ApplyEnrollments` under the ring PDA's signature. It refuses a tracking registry other than the one the ring account binds. The enrollment writer signs.
+14. `SettleActualOutput`: tag 67. Verifies a no-spend recipient certificate, reserves its owner commitment through native SPP and settles one live-balance deposit at or above the minimum. The reservation payer and the depositor sign.
 
 ### Storage Program
 
@@ -492,7 +508,7 @@ The **Ring Program** checks only the required co-signer signature, never the lim
 16. Both confidential owner rails stay. The program admits an entry key on every rail but the delegate's. The SDKs refuse a default-ring input on the in-proof rail, and a hidden owner's ring notes beside its own default-ring note.
 17. This repository never refactors zolana circuits. They are audited, and a source change reopens the audit.
 18. The transfer statement binds each output record and, through the auditor stream, each slot's recipient key. The proof makes each record's encryption to its supplied key correct, and the sender chooses the key. One record per output serves the recipient and the auditor.
-19. A deposit proves on a transfer key and opens the curator root. Curator asset lists then admit deposits.
+19. An ordinary deposit proves on a transfer key and opens the curator root when the policy uses one. Curator asset lists then admit deposits.
 20. The SDKs refuse a merge whose payer is the owner under a nonzero key, on every ring. The merge circuit admits it, and such a payer names the owner.
 21. Every ring merge proves one record of its output and the seed, sealed to the owner's viewing key, and an envelope that opens it to the auditor. Both stay in the ring instruction, since SPP's merge data has no free output field. SPP's proof ties every input to that owner, asset and sum, so the ring proof opens no input and one ring key serves every width.
 22. A deployment keeps reader grants in one store. Every read checks one source of truth.

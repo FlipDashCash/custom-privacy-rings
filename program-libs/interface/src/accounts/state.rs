@@ -138,7 +138,7 @@ le_getters! {
 pub struct RingPolicy {
     pub discriminator: u8,
     pub bump: u8,
-    /// [`RingMode`] byte.
+    /// Immutable rail mode and measured-deposit opt-in.
     pub mode: u8,
     pub co_signers: CoSignerCounts,
     pub roles: RingRoles,
@@ -215,6 +215,10 @@ impl NewRing {
 impl RingPolicy {
     pub fn mode(&self) -> Result<RingMode, CustomRingError> {
         RingMode::try_from(self.mode)
+    }
+
+    pub const fn measured_deposits_enabled(&self) -> bool {
+        self.mode == ANONYMOUS_MEASURED_MODE
     }
 
     /// A policy ring pins its table at `Initialize`, an audit-only ring never writes one.
@@ -567,13 +571,16 @@ pub enum RingMode {
     Anonymous = 2,
 }
 
+/// Stored mode for an anonymous audit-only ring that enables measured deposits.
+pub const ANONYMOUS_MEASURED_MODE: u8 = 3;
+
 impl TryFrom<u8> for RingMode {
     type Error = CustomRingError;
 
     fn try_from(byte: u8) -> Result<Self, CustomRingError> {
         match byte {
             0 => Ok(Self::Confidential),
-            2 => Ok(Self::Anonymous),
+            2 | ANONYMOUS_MEASURED_MODE => Ok(Self::Anonymous),
             _ => Err(CustomRingError::InvalidRingMode),
         }
     }
