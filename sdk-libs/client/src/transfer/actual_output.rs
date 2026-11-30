@@ -5,12 +5,19 @@
 //! atomically in the Ring program. Applications must approve the complete transaction.
 
 use custom_ring_interface::{
-    actual_output::{ActualOutputIxData, ACTUAL_OUTPUT_FORMAT},
+    actual_output::{ActualOutputIntent, ActualOutputIxData, ACTUAL_OUTPUT_FORMAT},
     CustomRingError, InstructionTag, RingMode, RingRail, RingTransactData, RootRead,
     MEMBER_REGISTRY_EMPTY_ROOT,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
+use spl_token_2022_interface::{
+    extension::{
+        transfer_fee::TransferFeeConfig, BaseStateWithExtensions, ExtensionType,
+        PodStateWithExtensions,
+    },
+    pod::PodMint,
+};
 use spr_client::{AsyncRpc, IndexerRpcConfig};
 use spr_interface::{
     instruction::{
@@ -55,6 +62,11 @@ pub struct ActualOutputDescriptorParams<'a> {
     pub asset: DepositAsset,
     pub authority: Address,
     pub reservation_payer: Address,
+    pub minimum_output: u64,
+    /// SOL only; measured after reservation and tree fees.
+    pub keep_lamports: u64,
+    /// Exact on-chain certificate expiry, in Unix seconds.
+    pub expiry_unix_ts: u32,
 }
 
 /// A prepared certificate and its one-use SPP address proof.
@@ -64,6 +76,9 @@ pub struct ActualOutputDescriptor {
     asset: DepositAsset,
     authority: Address,
     reservation_payer: Address,
+    minimum_output: u64,
+    keep_lamports: u64,
+    expiry_unix_ts: u32,
     output_tree: Address,
     registries: Vec<Address>,
     owner_utxo_hash: [u8; 32],
@@ -92,6 +107,7 @@ pub struct ActualOutputSettlementParams<'a> {
     pub minimum_output: u64,
     /// SOL only. Measured after the reservation, including any tree-fee debit.
     pub keep_lamports: u64,
+    pub expiry_unix_ts: u32,
 }
 
 /// Private bridge from the existing public-owner transfer pipeline.
@@ -154,9 +170,37 @@ pub async fn prepare_actual_output_descriptor<R: AsyncRpc, I: RingIndexerBackend
         if mint.owner != spl.token_program {
             return Err(invalid());
         }
+        if spl.token_program == SPL_TOKEN_2022_PROGRAM_ID.into() {
+            reject_positive_transfer_fee(&mint.data, spl.mint)?;
+        }
     }
+    let (source, asset_kind, mint, token_program) = match params.asset {
+        DepositAsset::Sol => (params.authority.to_bytes(), 0, [0; 32], [0; 32]),
+        DepositAsset::Spl(spl) => (
+            spl.user_token.to_bytes(),
+            1,
+            spl.mint.to_bytes(),
+            spl.token_program.to_bytes(),
+        ),
+    };
+    let intent_hash = ActualOutputIntent {
+        ring_program_id: params.ring.program_id().to_bytes(),
+        authority: params.authority.to_bytes(),
+        source,
+        asset_kind,
+        mint,
+        token_program,
+        output_tree: params.output_tree.to_bytes(),
+        reservation_payer: params.reservation_payer.to_bytes(),
+        minimum_output: params.minimum_output,
+        keep_lamports: params.keep_lamports,
+        expiry_unix_ts: params.expiry_unix_ts,
+    }
+    .hash()?;
     let prepared = PreparedRingDeposit::draw_measured(&params, output_tree_id, rpc).await?;
-    let certificate = prepared.prove_measured_certificate(client).await?;
+    let certificate = prepared
+        .prove_measured_certificate(client, intent_hash)
+        .await?;
     if certificate.output_tree != params.output_tree
         || certificate.registries != policy.root_registries(read).collect::<Vec<_>>()
     {
@@ -174,6 +218,9 @@ pub async fn prepare_actual_output_descriptor<R: AsyncRpc, I: RingIndexerBackend
         asset: params.asset,
         authority: params.authority,
         reservation_payer: params.reservation_payer,
+        minimum_output: params.minimum_output,
+        keep_lamports: params.keep_lamports,
+        expiry_unix_ts: params.expiry_unix_ts,
         output_tree: certificate.output_tree,
         registries: certificate.registries,
         owner_utxo_hash: certificate.owner_utxo_hash,
@@ -183,6 +230,29 @@ pub async fn prepare_actual_output_descriptor<R: AsyncRpc, I: RingIndexerBackend
         nullifier_root_index,
         reservation_proof,
     })
+}
+
+fn reject_positive_transfer_fee(data: &[u8], mint: Address) -> Result<(), RingError> {
+    let state = PodStateWithExtensions::<PodMint>::unpack(data).map_err(|_| invalid())?;
+    if !state
+        .get_extension_types()
+        .map_err(|_| invalid())?
+        .contains(&ExtensionType::TransferFeeConfig)
+    {
+        return Ok(());
+    }
+    let fee = state
+        .get_extension::<TransferFeeConfig>()
+        .map_err(|_| invalid())?;
+    if [&fee.older_transfer_fee, &fee.newer_transfer_fee]
+        .into_iter()
+        .any(|schedule| {
+            u64::from(schedule.maximum_fee) > 0 && u16::from(schedule.transfer_fee_basis_points) > 0
+        })
+    {
+        return Err(RingError::MeasuredTransferFeeUnsupported { mint });
+    }
+    Ok(())
 }
 
 fn reservation_input(
@@ -261,7 +331,9 @@ pub fn build_settle_actual_output_instruction(
     params: ActualOutputSettlementParams<'_>,
 ) -> Result<Instruction, RingError> {
     let descriptor = params.descriptor;
-    if params.minimum_output == 0
+    if params.minimum_output != descriptor.minimum_output
+        || params.keep_lamports != descriptor.keep_lamports
+        || params.expiry_unix_ts != descriptor.expiry_unix_ts
         || !(1..=2).contains(&descriptor.registries.len())
         || params.asset != descriptor.asset
         || params.authority != descriptor.authority
@@ -308,7 +380,11 @@ pub fn build_settle_actual_output_instruction(
         nullifier_root_index: descriptor.nullifier_root_index,
         reservation_proof: descriptor.reservation_proof,
     };
-    let restored = request.parse_certificate()?.transact().data().encode()?;
+    let parsed = request.parse_certificate()?;
+    if parsed.transact().data().expiry_unix_ts != descriptor.expiry_unix_ts {
+        return Err(invalid());
+    }
+    let restored = parsed.transact().data().encode()?;
     if descriptor.certificate.get(1..) != Some(restored.as_slice()) {
         return Err(invalid());
     }
@@ -378,4 +454,73 @@ fn check_token_program(program: Address) -> Result<(), RingError> {
 
 fn invalid() -> RingError {
     CustomRingError::InvalidSettlementAccounts.into()
+}
+
+#[cfg(test)]
+mod transfer_fee_tests {
+    use super::*;
+    use spl_token_2022_interface::extension::{
+        metadata_pointer::MetadataPointer, BaseStateWithExtensionsMut, PodStateWithExtensionsMut,
+    };
+
+    fn mint_data(older: u16, newer: u16) -> Vec<u8> {
+        let mut data = vec![
+            0;
+            ExtensionType::try_calculate_account_len::<PodMint>(&[
+                ExtensionType::TransferFeeConfig,
+            ])
+            .unwrap()
+        ];
+        let mut state =
+            PodStateWithExtensionsMut::<PodMint>::unpack_uninitialized(&mut data).unwrap();
+        let fee = state.init_extension::<TransferFeeConfig>(false).unwrap();
+        fee.older_transfer_fee.maximum_fee = 100u64.into();
+        fee.older_transfer_fee.transfer_fee_basis_points = older.into();
+        fee.newer_transfer_fee.maximum_fee = 100u64.into();
+        fee.newer_transfer_fee.transfer_fee_basis_points = newer.into();
+        state.base.is_initialized = true.into();
+        state.init_account_type().unwrap();
+        data
+    }
+
+    #[test]
+    fn zero_fee_extension_is_supported() {
+        assert!(
+            reject_positive_transfer_fee(&mint_data(0, 0), Address::new_from_array([7; 32]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn either_positive_fee_schedule_is_rejected() {
+        let mint = Address::new_from_array([7; 32]);
+        for data in [mint_data(250, 0), mint_data(0, 250)] {
+            assert!(matches!(
+                reject_positive_transfer_fee(&data, mint),
+                Err(RingError::MeasuredTransferFeeUnsupported { mint: found }) if found == mint
+            ));
+        }
+    }
+
+    #[test]
+    fn metadata_pointer_mint_is_supported() {
+        let mut data = vec![
+            0;
+            ExtensionType::try_calculate_account_len::<PodMint>(&[
+                ExtensionType::MetadataPointer,
+            ])
+            .unwrap()
+        ];
+        let mut state =
+            PodStateWithExtensionsMut::<PodMint>::unpack_uninitialized(&mut data).unwrap();
+        state.init_extension::<MetadataPointer>(false).unwrap();
+        state.base.is_initialized = true.into();
+        state.init_account_type().unwrap();
+        assert!(reject_positive_transfer_fee(&data, Address::new_from_array([7; 32])).is_ok());
+    }
+
+    #[test]
+    fn malformed_mint_is_refused() {
+        assert!(reject_positive_transfer_fee(&[1, 2], Address::new_from_array([7; 32])).is_err());
+    }
 }

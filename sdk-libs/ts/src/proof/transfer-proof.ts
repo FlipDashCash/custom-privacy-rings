@@ -121,6 +121,8 @@ export function transferProofRequest(
     proving: PolicyProving;
     publicInputHash: Bytes32;
     privateTxHash: Bytes32;
+    /** Certificate-only singleton AddressChain; ordinary transfers derive their own. */
+    measuredAddressChain?: Bytes32;
     /** The in-proof owner, zero on every other rail. */
     sender: Bytes32;
     inProof: boolean;
@@ -162,7 +164,8 @@ export function transferProofRequest(
     voucher: input.voucher,
     inputCount: inputs.length,
     // `private_tx_hash` alone checks it, no address enters a ring input slot.
-    addressChain: privateTxAddressChain(sppPrivateTxHashInput(proofInputs)),
+    addressChain:
+      input.measuredAddressChain ?? privateTxAddressChain(sppPrivateTxHashInput(proofInputs)),
     inputs: inputOpenings(inputs, inputClass),
     entries: entry ? entryOpenings(inputs, inputClass) : [],
     signerCount: signers.length,

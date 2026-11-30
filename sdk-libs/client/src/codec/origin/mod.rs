@@ -286,7 +286,12 @@ pub fn ring_event_origin_in(
     };
     // The reservation belongs to the default SPP domain and retains its global event ordinal.
     let measured_reservation = source_tag == tag::TRANSACT
-        && measured_caller.is_some_and(|caller| caller.data.get(1) == Some(&ACTUAL_OUTPUT_FORMAT));
+        && measured_caller.is_some_and(|caller| {
+            caller.data.get(1).is_some_and(|format| {
+                *format == measured_deposit::LEGACY_ACTUAL_OUTPUT_FORMAT
+                    || *format == ACTUAL_OUTPUT_FORMAT
+            })
+        });
     let ring_invoked = !measured_reservation
         && ring_instructions
             .iter()

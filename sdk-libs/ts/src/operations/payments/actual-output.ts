@@ -1,5 +1,6 @@
 /** Audited runtime-amount output settlement using unchanged stock Ring certificates and SPP notes. */
-import type { Instruction } from "@solana/kit";
+import { unwrapOption, type Instruction } from "@solana/kit";
+import { getMintDecoder } from "@solana-program/token-2022";
 import { initializePoseidon } from "@heliuslabs/spr";
 import type { SprClient } from "@heliuslabs/spr/client";
 import {
@@ -7,10 +8,12 @@ import {
   meta,
   SYSTEM_PROGRAM,
   equalBytes,
+  privateTxHash,
   concatBytes,
   ringAuthAddress,
   splInterfaceWithBump,
   signerAddress,
+  ZERO_32,
 } from "@heliuslabs/spr/internal";
 import {
   SHIELDED_POOL_PROGRAM_ID,
@@ -28,6 +31,7 @@ import { MEMBER_REGISTRY_EMPTY_ROOT } from "../../protocol/membership/member-ope
 import { ringPolicyAddress } from "../../protocol/pda/index.js";
 import {
   compactMeasuredCertificate,
+  parseMeasuredCertificate,
   RingTransactData,
 } from "../../protocol/transaction/transact.js";
 import {
@@ -37,6 +41,10 @@ import {
 import { bootstrapSlotTag, ringIdField, slotTag } from "../../crypto/derivation/ring-stream.js";
 import { RingPaymentRequest } from "../../crypto/keys/ring-address.js";
 import { RingError } from "../../protocol/error.js";
+import {
+  hashMeasuredSettlementIntent,
+  type MeasuredCertificateTerms,
+} from "../../protocol/transaction/measured-intent.js";
 import { PreparedRingDeposit, type RingDepositParams } from "./deposit.js";
 import { measuredDepositCertificate } from "../workflow/pipeline.js";
 import { ringRegistrySlots, transferRootRead } from "../workflow/ring-reads.js";
@@ -51,6 +59,9 @@ export interface ActualOutputDescriptor {
   readonly asset: Address;
   readonly authority: Address;
   readonly reservationPayer: Address;
+  readonly minimumOutput: bigint;
+  readonly keepLamports: bigint;
+  readonly expiryUnixTs: number;
   readonly sourceTokenAccount?: Address;
   readonly tokenProgram?: Address;
   readonly outputTree: Address;
@@ -62,6 +73,42 @@ export interface ActualOutputDescriptor {
   readonly nativeReservation: Readonly<{ nullifierRootIndex: number; proof: TransactProof }>;
 }
 
+/** Reject transfer-fee schedules that stock SPP cannot credit exactly. */
+export async function assertMeasuredMintSupported(
+  client: Pick<SprClient, "getAccount">,
+  asset: Address | undefined,
+  context?: RequestContext,
+): Promise<void> {
+  if (asset === undefined || asset === SOL_MINT) return;
+  const account = await client.getAccount(asset, context);
+  if (
+    account === undefined ||
+    (account.owner !== SPL_TOKEN_PROGRAM_ID && account.owner !== SPL_TOKEN_2022_PROGRAM_ID)
+  )
+    throw invalid();
+  if (account.owner !== SPL_TOKEN_2022_PROGRAM_ID) return;
+  let extensions;
+  try {
+    extensions = unwrapOption(getMintDecoder().decode(account.data).extensions) ?? [];
+  } catch {
+    throw new RingError("RING_BUILD_DEPOSIT", {
+      details: { reason: "invalid Token-2022 mint for measured deposit" },
+    });
+  }
+  const fee = extensions.find((item) => item.__kind === "TransferFeeConfig");
+  if (
+    fee?.__kind === "TransferFeeConfig" &&
+    [fee.olderTransferFee, fee.newerTransferFee].some(
+      (schedule) => schedule.maximumFee > 0n && schedule.transferFeeBasisPoints > 0,
+    )
+  )
+    throw new RingError("RING_MEASURED_TRANSFER_FEE_UNSUPPORTED", {
+      details: {
+        reason: "positive Token-2022 transfer fees cannot settle into the stock SPP vault",
+      },
+    });
+}
+
 /** Prepares a synthetic amount-one certificate and a stock SPP address reservation. */
 export async function prepareActualOutputDescriptor(
   params: Omit<RingDepositParams, "amount" | "cosigner" | "recipient"> & {
@@ -69,7 +116,7 @@ export async function prepareActualOutputDescriptor(
     readonly client: RingDepositParams["client"] & Pick<SprClient, "proveTransact">;
     /** Tree-0 proving client when the deposit client is configured for another output tree. */
     readonly reservationClient?: Pick<SprClient, "proveTransact">;
-  },
+  } & MeasuredCertificateTerms,
   context?: RequestContext,
 ): Promise<ActualOutputDescriptor> {
   const { feePayer, depositor = feePayer } = params;
@@ -105,6 +152,7 @@ export async function prepareActualOutputDescriptor(
     )
       throw invalid();
   }
+  await assertMeasuredMintSupported(params.client, params.asset, context);
   const prepared = await PreparedRingDeposit.prepare(
     { ...params, feePayer, depositor: authority, amount: 1n },
     context,
@@ -113,7 +161,11 @@ export async function prepareActualOutputDescriptor(
   try {
     const proven = await prepared.proveTransfer(params.client, context, {
       transaction: {},
-      [measuredDepositCertificate]: true,
+      [measuredDepositCertificate]: {
+        minimumOutput: params.minimumOutput,
+        keepLamports: params.keepLamports,
+        expiryUnixTs: params.expiryUnixTs,
+      },
       approve({ proofInputs }) {
         // The pipeline checks that this certificate spends no inputs before approving it.
         privateTxBlinding = proofInputs.privateTxBlinding();
@@ -172,6 +224,9 @@ export async function prepareActualOutputDescriptor(
       asset,
       authority,
       reservationPayer: accounts.payer,
+      minimumOutput: params.minimumOutput,
+      keepLamports: params.keepLamports,
+      expiryUnixTs: params.expiryUnixTs,
       ...(funding.kind === "spl"
         ? { sourceTokenAccount: funding.sourceTokenAccount, tokenProgram: funding.tokenProgram }
         : {}),
@@ -196,7 +251,8 @@ export interface ActualOutputSettlementParams {
   /** Pays the SPP address tree fee. */
   readonly reservationPayer: Address;
   readonly minimumOutput: bigint;
-  readonly keepLamports?: bigint;
+  readonly keepLamports: bigint;
+  readonly expiryUnixTs: number;
   readonly sourceTokenAccount?: Address;
   readonly tokenProgram?: Address;
 }
@@ -212,15 +268,17 @@ export async function buildSettleActualOutputInstruction(
     sourceTokenAccount,
     tokenProgram,
     minimumOutput,
-    keepLamports = 0n,
+    keepLamports,
+    expiryUnixTs,
   } = params;
   if (
     authority !== descriptor.authority ||
     reservationPayer !== descriptor.reservationPayer ||
     sourceTokenAccount !== descriptor.sourceTokenAccount ||
     tokenProgram !== descriptor.tokenProgram ||
-    minimumOutput <= 0n ||
-    keepLamports < 0n ||
+    minimumOutput !== descriptor.minimumOutput ||
+    keepLamports !== descriptor.keepLamports ||
+    expiryUnixTs !== descriptor.expiryUnixTs ||
     (descriptor.registries.length !== 1 && descriptor.registries.length !== 2)
   )
     throw invalid();
@@ -258,6 +316,36 @@ export async function buildSettleActualOutputInstruction(
       meta(splInterface, false, true),
     );
   }
+  const parsed = parseMeasuredCertificate(descriptor.certificate);
+  await initializePoseidon();
+  const intentHash = hashMeasuredSettlementIntent({
+    ringProgramId: descriptor.ringProgramId,
+    authority,
+    source: sourceTokenAccount ?? authority,
+    asset:
+      descriptor.asset === SOL_MINT
+        ? { kind: "sol" }
+        : { kind: "spl", mint: descriptor.asset, tokenProgram: tokenProgram! },
+    outputTree: descriptor.outputTree,
+    reservationPayer,
+    minimumOutput,
+    keepLamports,
+    expiryUnixTs,
+  });
+  if (
+    parsed.expiryUnixTs !== expiryUnixTs ||
+    parsed.outputs.length !== 2 ||
+    !equalBytes(
+      parsed.privateTxHash,
+      privateTxHash({
+        inputHashes: [ZERO_32],
+        outputHashes: parsed.outputs.map((output) => output.hash),
+        addressNullifiers: [intentHash],
+        blinding: descriptor.privateTxBlinding,
+      }),
+    )
+  )
+    throw invalid();
   const certificate = compactMeasuredCertificate(descriptor.certificate);
   out.u16(certificate.length, "certificate.length").bytes(certificate);
   const { nullifierRootIndex, proof } = descriptor.nativeReservation;

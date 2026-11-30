@@ -180,6 +180,8 @@ export interface AuditedRingTransaction {
   readonly payloadErrors: readonly OutputPayloadError[];
   /** One per published slot, a payload error names its slot here. */
   readonly outputCommitments: readonly Bytes32[];
+  /** Measured deposit: the public owner hash is rebuilt only when its nullifier key is published. */
+  readonly measuredOwnerOpening?: "verified" | "unresolved";
   /** The owner of note 0, absent off an anonymous or entry frame and while the auditor lacks that note. */
   readonly sender?: AuditedSender;
   /** One per published nullifier, notes, addresses and padding alike. */
@@ -771,7 +773,11 @@ function auditMeasuredDeposit(
   const { transaction, deposit } = confirmed;
   const [slot] = transaction.outputSlots;
   if (slot === undefined) throw auditRefusal("measured deposit output");
-  const { record, txViewingPublicKey } = openMeasuredAuditRecord(deposit, auditor);
+  const { record, ownerOpening, txViewingPublicKey } = openMeasuredAuditRecord(
+    deposit,
+    auditor,
+    slot.outputContext,
+  );
   if (record.kind !== RecordKind.ring) throw auditRefusal("measured deposit record");
   const opened = openSlotRecord(
     { ringId: ringIdField(deposit.ringProgramId), anonymous: true },
@@ -790,6 +796,7 @@ function auditMeasuredDeposit(
         ? []
         : [{ slotIndex: 0, kind: opened.ok ? ("commitment" as const) : opened.kind }],
     outputCommitments: [slot.outputContext.hash],
+    measuredOwnerOpening: ownerOpening,
     inputs: [],
     entries: [],
   });

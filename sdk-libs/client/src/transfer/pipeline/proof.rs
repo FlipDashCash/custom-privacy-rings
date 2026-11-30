@@ -60,7 +60,10 @@ impl Assembled {
             voucher: self.voucher,
             input_count: byte(frame.published_inputs)?,
             inputs: audit.input_openings(class)?,
-            address_chain: audit.address_chain()?,
+            address_chain: match self.measured_address_chain {
+                Some(intent_hash) => intent_hash,
+                None => audit.address_chain()?,
+            },
             entries,
             signer_count: byte(owner_run.len())?,
             signers: signer_identities(owner_run, class)?,

@@ -2,7 +2,7 @@
 
 use borsh::BorshDeserialize;
 use custom_ring_interface::{
-    actual_output::{ActualOutputIxData, MEASURED_NOTE_RING_DATA_HASH},
+    actual_output::{ActualOutputIxData, ACTUAL_OUTPUT_FORMAT, MEASURED_NOTE_RING_DATA_HASH},
     AuditorMessage, InstructionTag, ParsedTransact, RailAuthorization, RecordForm, RecordKind,
     RingRail, RingTransactData, SlotBody,
 };
@@ -46,9 +46,24 @@ use crate::{
 
 const RECOVERY_MAGIC: &[u8; 8] = b"CRADNOTE";
 const DESCRIPTOR_SLOT: u8 = 1;
+/// Finalized historical settlements remain recoverable after new issuance moves to V6.
+pub(crate) const LEGACY_ACTUAL_OUTPUT_FORMAT: u8 = 5;
 
 fn invalid() -> AuditError {
     AuditError::ConfirmedEventMismatch
+}
+
+fn parse_finalized_settlement(data: &[u8]) -> Result<ActualOutputIxData, AuditError> {
+    let request: ActualOutputIxData = wincode::deserialize_exact(data).map_err(|_| invalid())?;
+    if !matches!(
+        request.format,
+        LEGACY_ACTUAL_OUTPUT_FORMAT | ACTUAL_OUTPUT_FORMAT
+    ) || request.minimum_output == 0
+        || (request.asset != DepositAssetKind::Sol && request.keep_lamports != 0)
+    {
+        return Err(invalid());
+    }
+    Ok(request)
 }
 
 fn decode(payload: &[u8]) -> Result<Option<EncryptedRingDepositOutput>, AuditError> {
@@ -350,7 +365,7 @@ pub(crate) fn validate_measured_event(
     emitted: &ParsedInstruction,
     event: &GeneralEvent,
 ) -> Result<(), AuditError> {
-    let request = ActualOutputIxData::parse(&caller.data[1..]).map_err(|_| invalid())?;
+    let request = parse_finalized_settlement(&caller.data[1..])?;
     let cert = request.parse_certificate().map_err(|_| invalid())?;
     let deposit = RingDepositIxDataRef::from_bytes(&source.data[1..]).map_err(|_| invalid())?;
     let ([asset], [entry], [output], [settled]) = (

@@ -4229,6 +4229,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "measured-pda-forwarder"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "custom-ring-interface",
+ "pinocchio 0.11.2",
+ "spr-interface",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

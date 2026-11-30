@@ -17,4 +17,4 @@ export const RingInstructionTag = Object.freeze({
 export type RingInstructionTag = (typeof RingInstructionTag)[keyof typeof RingInstructionTag];
 
 /** Format discriminator written after the measured settlement instruction tag. */
-export const ACTUAL_OUTPUT_FORMAT = 5;
+export const ACTUAL_OUTPUT_FORMAT = 6;

@@ -2,7 +2,12 @@
 import { initializePoseidon } from "@heliuslabs/spr";
 import { equalBytes, type SolanaRpc, type RingDepositOutput } from "@heliuslabs/spr/internal";
 import type { Bytes32, RequestContext } from "@heliuslabs/spr/interface";
-import { ownerHash, X25519PublicKey, type X25519Keypair } from "@heliuslabs/spr/keypair";
+import {
+  ownerHash,
+  solanaOwnerIdentity,
+  X25519PublicKey,
+  type X25519Keypair,
+} from "@heliuslabs/spr/keypair";
 import {
   ownerUtxoHash,
   type AssetRegistry,
@@ -17,9 +22,10 @@ import {
 import { openRecipientNote, type OpenedRingNote } from "../crypto/derivation/blinding.js";
 import { txKeySlotSecret } from "../crypto/derivation/ring-stream.js";
 import { isSmallOrder } from "../crypto/keys/x25519.js";
-import { RecordKind, type OutputRecord } from "../protocol/codec/audit-stream.js";
+import { namedNullifierPk, RecordKind, type OutputRecord } from "../protocol/codec/audit-stream.js";
 import { RingError } from "../protocol/error.js";
 import {
+  checkMeasuredCommitments,
   invalidMeasuredDeposit,
   MEASURED_DESCRIPTOR_SLOT,
   measuredDepositOutput,
@@ -121,6 +127,7 @@ export async function openFinalizedActualOutput(
         details: { transactionId: candidate.transaction.txSignature },
       });
     await input.verify(candidate.transaction, event.ringProgramId, context);
+    checkMeasuredCommitments(event, slot.outputContext);
   }
   return found;
 }
@@ -133,7 +140,7 @@ export async function openActualOutputForAuditor(
     auditor: X25519Keypair;
   }>,
   context?: RequestContext,
-): Promise<OutputRecord | undefined> {
+): Promise<MeasuredAuditorRecord | undefined> {
   const candidate = actualOutputCandidate(input.transaction);
   if (candidate === undefined) return undefined;
   const origin = new RpcTransactionOrigin(input.solanaRpc, "finalized");
@@ -144,11 +151,23 @@ export async function openActualOutputForAuditor(
   );
   if (confirmed?.kind !== "measuredDeposit") throw invalidMeasuredDeposit();
   await initializePoseidon();
-  return openMeasuredAuditRecord(confirmed.deposit, input.auditor).record;
+  const [slot] = confirmed.transaction.outputSlots;
+  if (slot === undefined) throw invalidMeasuredDeposit();
+  const { record, ownerOpening } = openMeasuredAuditRecord(
+    confirmed.deposit,
+    input.auditor,
+    slot.outputContext,
+  );
+  return Object.freeze({ ...record, ownerOpening });
 }
 
 /** @internal Opens the descriptor from provenance checked by the caller. */
-export function openMeasuredAuditRecord(event: RingDepositOutput, auditor: X25519Keypair) {
+export function openMeasuredAuditRecord(
+  event: RingDepositOutput,
+  auditor: X25519Keypair,
+  context: OutputSlot["outputContext"],
+) {
+  checkMeasuredCommitments(event, context);
   const { data, delivery, body } = deliveryOf(event);
   const layout = RingTransactData.streamLayout(data);
   const disclosure = openRingDisclosure(auditor, {
@@ -168,14 +187,36 @@ export function openMeasuredAuditRecord(event: RingDepositOutput, auditor: X2551
       recipientViewingKey: X25519PublicKey.fromBytes(taggedX25519(recipient)),
     });
     const { record, payload } = openDescriptorRecord(body, event.asset, secret);
+    const ownerOpening = checkPublishedOwner(record, event);
     return {
       record: effectiveRecord(record, event),
+      ownerOpening,
       payload,
       txViewingPublicKey: delivery.txViewingPublicKey,
     };
   } finally {
     secret?.fill(0);
     txKey.destroy();
+  }
+}
+
+/** A nonzero Ring key is unpublished; its owner opening needs a separate trusted resolution. */
+export type MeasuredAuditorRecord = OutputRecord &
+  Readonly<{ ownerOpening: "verified" | "unresolved" }>;
+
+function checkPublishedOwner(
+  record: OutputRecord,
+  event: RingDepositOutput,
+): "verified" | "unresolved" {
+  const nullifierPk = namedNullifierPk(record.key);
+  if (nullifierPk === undefined) return "unresolved";
+  try {
+    const owner = ownerHash(solanaOwnerIdentity(record.ownerKey), nullifierPk) as Bytes32;
+    if (!equalBytes(ownerUtxoHash(owner, record.blinding), event.ownerUtxoHash))
+      throw invalidMeasuredDeposit();
+    return "verified";
+  } catch {
+    throw invalidMeasuredDeposit();
   }
 }
 

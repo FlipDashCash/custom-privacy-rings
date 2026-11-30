@@ -17,6 +17,8 @@ import {
   concatBytes,
   encodeBase58,
   equalBytes,
+  privateTxHash as sppPrivateTxHash,
+  sppPrivateTxHashInput,
   meta,
   signerAddress,
   solanaOwnerIdentity,
@@ -66,6 +68,10 @@ import {
 import { transferLayout } from "../../protocol/transaction/transfer-layout.js";
 import type { ApprovedTransfer } from "../../protocol/ring-rpc/ring-rpc-types.js";
 import { ringIdField } from "../../crypto/derivation/ring-stream.js";
+import {
+  hashMeasuredSettlementIntent,
+  type MeasuredCertificateTerms,
+} from "../../protocol/transaction/measured-intent.js";
 
 import { RingInstructionTag, ringComputeUnitLimit } from "../management/admin.js";
 import {
@@ -329,6 +335,7 @@ interface AssembledTransfer {
   /** SPP's owner signer run by owner identity, empty on the authority rails. */
   readonly signers: readonly Bytes32[];
   readonly privateTxHash: Bytes32;
+  readonly measuredAddressChain?: Bytes32;
   /** The one ring statement, hashed as the program rebuilds it. */
   readonly publicInputHash: Bytes32;
   readonly accounts: RingTransactAccounts;
@@ -373,7 +380,7 @@ export type StagedTransferInput = Readonly<{
   /** Every owner reads the private lists under it on a ring that commits its tag. */
   ringSalt?: Bytes32;
   transaction?: RingTransactionFrame;
-  [measuredDepositCertificate]?: true;
+  [measuredDepositCertificate]?: MeasuredCertificateTerms;
   approve?: (coSigners: readonly Address[], proofInputs: SppProofInputs) => Promise<void>;
 }>;
 
@@ -383,7 +390,7 @@ export function proveStagedTransfer(
   context?: RequestContext,
 ): Promise<ProvenRingTransfer> {
   return assembleStagedTransfer(input, context, async (assembled) => {
-    if (input[measuredDepositCertificate] === true) checkMeasuredDeposit(assembled);
+    if (input[measuredDepositCertificate] !== undefined) checkMeasuredDeposit(assembled);
     await input.approve?.(assembled.coSigners, assembled.proofInputs);
     return proveAssembled(input, assembled, context);
   });
@@ -665,6 +672,7 @@ function sealStagedTransfer(
     staged: Omit<StagedTransfer, "spend"> &
       Readonly<{ spend: Pick<RailSpend, "rail" | "inProofOwner" | "publicOwners"> }>;
     voucher?: VouchSigner;
+    measuredCertificateTerms?: MeasuredCertificateTerms;
   }>,
 ): SealedTransfer {
   const { ringProgramId, config, staged, plan } = input;
@@ -696,6 +704,7 @@ function sealStagedTransfer(
         staged.proofInputs,
         auditorMessageData(sealed, auditor),
         staged.extensions ?? NO_EXTENSIONS,
+        input.measuredCertificateTerms,
       ),
     });
   } catch (cause) {
@@ -719,6 +728,9 @@ async function assembleStagedTransfer<T>(
   const { sealed, published, inputs, shape, proofInputs } = sealStagedTransfer({
     ...input,
     plan,
+    ...(input[measuredDepositCertificate] === undefined
+      ? {}
+      : { measuredCertificateTerms: input[measuredDepositCertificate] }),
   });
   const auditor = config.auditorPublicKey;
   try {
@@ -768,7 +780,6 @@ async function assembleStagedTransfer<T>(
     const partyIdentities =
       spend.anonymous?.partyIdentities(coSigners) ??
       Array.from({ length: ANONYMOUS_PARTIES }, () => zeroField());
-    const privateTxHash = proofInputs.privateTxHash();
     const statementSender =
       spend.inProofOwner === undefined
         ? zeroField()
@@ -789,6 +800,12 @@ async function assembleStagedTransfer<T>(
         ? {}
         : { cache: TransactCacheAccounts.read(proofInputs.cacheAccounts.read) }),
     });
+    const measured = input[measuredDepositCertificate];
+    const measuredBinding =
+      measured === undefined
+        ? undefined
+        : bindMeasuredCertificate(measured, proofInputs, accounts, ringProgramId);
+    const privateTxHash = measuredBinding?.privateTxHash ?? proofInputs.privateTxHash();
     const ringId = ringIdField(ringProgramId);
     const approval =
       staged.approvalBlinder === undefined
@@ -843,7 +860,7 @@ async function assembleStagedTransfer<T>(
     )
       throw new RingError("RING_EXTERNAL_DATA_MISMATCH");
     // The measured proof signs a certificate; its outer settlement is sized by its caller.
-    if (input[measuredDepositCertificate] !== true) {
+    if (input[measuredDepositCertificate] === undefined) {
       const inline = await ringTransactInstruction(ringProgramId, accounts, preview);
       const computeUnitLimit = ringComputeUnitLimit(transactTag(ringRail));
       checkTransferFits(shape, {
@@ -870,6 +887,9 @@ async function assembleStagedTransfer<T>(
         sender: statementSender,
         signers,
         privateTxHash,
+        ...(measuredBinding === undefined
+          ? {}
+          : { measuredAddressChain: measuredBinding.intentHash }),
         publicInputHash,
         accounts,
         ringId,
@@ -893,6 +913,7 @@ function checkMeasuredDeposit({ preview, proofInputs }: AssembledTransfer): void
     preview.vouched ||
     preview.approval !== 0 ||
     Object.keys(preview.extensions).length !== 0 ||
+    proofInputs.inputUtxos.length === 0 ||
     proofInputs.inputUtxos.some((slot) => !slot.isDummy()) ||
     preview.interfaceTransfers.length !== 1 ||
     preview.interfaceTransfers[0]?.amount !== 1n ||
@@ -903,6 +924,51 @@ function checkMeasuredDeposit({ preview, proofInputs }: AssembledTransfer): void
     });
 }
 
+/** Rebuild the certificate hash from the source and signer accounts staged for this proof. */
+function bindMeasuredCertificate(
+  terms: MeasuredCertificateTerms,
+  proofInputs: SppProofInputs,
+  accounts: RingTransactAccounts,
+  ringProgramId: Address,
+): Readonly<{ intentHash: Bytes32; privateTxHash: Bytes32 }> {
+  const [deposit] = accounts.deposits ?? [];
+  if (
+    deposit === undefined ||
+    accounts.deposits?.length !== 1 ||
+    proofInputs.inputUtxos.length === 0 ||
+    proofInputs.inputUtxos.some((slot) => !slot.isDummy()) ||
+    proofInputs.externalData.interfaceTransfers.length !== 1 ||
+    proofInputs.externalData.interfaceTransfers[0]?.amount !== 1n ||
+    accounts.withdrawal !== undefined
+  )
+    throw new RingError("RING_BUILD_DEPOSIT", {
+      details: { reason: "invalid measured certificate shape" },
+    });
+  const authority = signerAddress(deposit.funder);
+  const intentHash = hashMeasuredSettlementIntent({
+    ringProgramId,
+    authority,
+    source: deposit.kind === "sol" ? authority : deposit.sourceTokenAccount,
+    asset:
+      deposit.kind === "sol"
+        ? { kind: "sol" }
+        : { kind: "spl", mint: deposit.mint, tokenProgram: deposit.tokenProgram },
+    outputTree: accounts.outputTree,
+    reservationPayer: proofInputs.payer,
+    ...terms,
+  });
+  const base = sppPrivateTxHashInput(proofInputs);
+  if (base.inputHashes.some((hash) => !equalBytes(hash, ZERO_32)))
+    throw new RingError("RING_BUILD_DEPOSIT", {
+      details: { reason: "measured certificate spends an input" },
+    });
+  const addressNullifiers = base.inputHashes.map((_, index) =>
+    index === 0 ? intentHash : ZERO_32,
+  );
+  const privateTxHash = sppPrivateTxHash({ ...base, addressNullifiers });
+  return Object.freeze({ intentHash, privateTxHash });
+}
+
 async function proveAssembled(
   input: StagedTransferInput,
   assembled: AssembledTransfer,
@@ -911,7 +977,7 @@ async function proveAssembled(
   const { client, ringProgramId, config, staged } = input;
   const { rail, spend } = staged;
   const { proofInputs, policy, coSigners, privateTxHash, ringId, preview, inputs } = assembled;
-  const certificate = input[measuredDepositCertificate] === true;
+  const certificate = input[measuredDepositCertificate] !== undefined;
   const request = transferProofRequest({
     rail,
     ringRail: spend.rail,
@@ -930,6 +996,9 @@ async function proveAssembled(
     proving: { ringId, publicSlots: assembled.slots },
     publicInputHash: assembled.publicInputHash,
     privateTxHash,
+    ...(assembled.measuredAddressChain === undefined
+      ? {}
+      : { measuredAddressChain: assembled.measuredAddressChain }),
     sender: assembled.sender,
     inProof: spend.inProofOwner !== undefined,
     publicOwners: spend.publicOwners === true,
@@ -1062,6 +1131,7 @@ function withAuditorMessage(
   proofInputs: SppProofInputs,
   message: Readonly<{ viewTag: Bytes32; data: Uint8Array }>,
   extensions: FrameExtensions,
+  measured?: MeasuredCertificateTerms,
 ): SppProofInputs {
   const external = proofInputs.externalData;
   return new SppProofInputs({
@@ -1070,7 +1140,7 @@ function withAuditorMessage(
     outputs: proofInputs.outputs,
     externalData: createExternalData({
       instructionDiscriminator: external.instructionDiscriminator,
-      expiryUnixTs: U32_MAX,
+      expiryUnixTs: measured === undefined ? U32_MAX : BigInt(measured.expiryUnixTs),
       interfaceTransfers: external.interfaceTransfers,
       ...defined({ dataHash: extensions.dataHash, ringDataHash: extensions.ringDataHash }),
       txViewingPublicKey: external.txViewingPublicKey,
@@ -1131,7 +1201,7 @@ function previewData(
     approval: policy.approvalMask,
     noSpend: input.noSpend,
     publicOwners: input.publicOwners,
-    expiryUnixTs: Number(U32_MAX),
+    expiryUnixTs: Number(external.expiryUnixTs),
     txViewingU: input.txViewingU,
     salt: external.salt,
     extensions: input.extensions,

@@ -910,9 +910,9 @@ export function approvedStage(
   if (approval === undefined) return {};
   return {
     transaction: approval.transaction,
-    ...(approval[measuredDepositCertificate] === true
-      ? { [measuredDepositCertificate]: true }
-      : {}),
+    ...(approval[measuredDepositCertificate] === undefined
+      ? {}
+      : { [measuredDepositCertificate]: approval[measuredDepositCertificate] }),
     approve: (coSigners, proofInputs) => approval.approve({ prepared, proofInputs, coSigners }),
   };
 }

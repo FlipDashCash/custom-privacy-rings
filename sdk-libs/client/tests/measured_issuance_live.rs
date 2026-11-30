@@ -13,11 +13,11 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use custom_ring_interface::actual_output::MEASURED_NOTE_RING_DATA_HASH;
+use custom_ring_interface::actual_output::{ActualOutputIxData, MEASURED_NOTE_RING_DATA_HASH};
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_commitment_config::CommitmentConfig;
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_instruction_error::InstructionError;
 use solana_rpc_client::{
     nonblocking::rpc_client::RpcClient as AsyncRpcClient, rpc_client::RpcClient,
@@ -519,20 +519,33 @@ impl TestClient {
                 asset: deposit_asset,
                 authority: execution.pubkey(),
                 reservation_payer: payer.pubkey(),
+                minimum_output: amount,
+                keep_lamports,
+                expiry_unix_ts: u32::MAX,
             },
         ))?;
         let prepare_elapsed_ms = prepare_started.elapsed().as_millis();
         assert_eq!(asset.balance(rpc, source)?, source_before);
         assert_eq!(asset.balance(rpc, vault)?, vault_before);
-        let settlement = |minimum_output| {
-            build_settle_actual_output_instruction(ActualOutputSettlementParams {
-                descriptor: &descriptor,
-                authority: execution.pubkey(),
-                reservation_payer: payer.pubkey(),
-                asset: deposit_asset,
-                minimum_output,
-                keep_lamports,
-            })
+        let settlement = |minimum_output| -> Result<Instruction> {
+            let mut instruction =
+                build_settle_actual_output_instruction(ActualOutputSettlementParams {
+                    descriptor: &descriptor,
+                    authority: execution.pubkey(),
+                    reservation_payer: payer.pubkey(),
+                    asset: deposit_asset,
+                    minimum_output: amount,
+                    keep_lamports,
+                    expiry_unix_ts: u32::MAX,
+                })?;
+            if minimum_output != amount {
+                // A changed settlement request must be rejected by the certified intent.
+                let mut request = ActualOutputIxData::parse(&instruction.data[1..])?;
+                request.minimum_output = minimum_output;
+                instruction.data.truncate(1);
+                instruction.data.extend(wincode::serialize(&request)?);
+            }
+            Ok(instruction)
         };
         let correct = settlement(amount)?;
         assert!([&funding, &correct].iter().all(|ix| ix
@@ -621,7 +634,7 @@ impl TestClient {
         let replay = land(
             rpc,
             payer,
-            &[funding, settlement(amount - 1)?],
+            &[funding, settlement(amount)?],
             &[payer, &execution],
             1_400_000,
         )?;
@@ -825,7 +838,7 @@ fn native_issue() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires native_issue and isolated, independently replayed services after blackout"]
+#[ignore = "requires native_issue, holder enrollment before blackout, and independent replay"]
 fn native_recover_and_exit() -> Result<()> {
     let fixture = fixture()?;
     assert!(fixture.mixed_sol);
@@ -953,5 +966,448 @@ fn recover_typescript_issuance() -> Result<()> {
         );
     }
     println!("{}", serde_json::to_string(&exits)?);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PdaCpiFixture {
+    genesis_hash: String,
+    ring_program: String,
+    tree: String,
+    #[serde(flatten)]
+    network: Network,
+    owner_file: PathBuf,
+    sponsor_file: PathBuf,
+    app_program: String,
+    evidence_file: PathBuf,
+    asset_file: Option<PathBuf>,
+}
+
+/// Positive local qualification of a generic test PDA as the settlement authority.
+/// The test-only forwarder promotes the PDA to a signer solely in the Ring
+/// authority slot. A separate sponsor funds the source and address reservation.
+#[test]
+#[ignore = "requires isolated Localnet, genuine stock keys and the generic measured PDA forwarder SBF"]
+fn measured_pda_cpi_issue_sol() -> Result<()> {
+    let context: PdaCpiFixture = read_json(Path::new(&env::var("RING_MEASURED_PDA_CONTEXT")?))?;
+    let ring = CustomRing::new(context.ring_program.parse()?);
+    let tree: Address = context.tree.parse()?;
+    let test = TestClient::for_wallet(
+        &context.genesis_hash,
+        &context.network,
+        ring,
+        tree,
+        &context.owner_file,
+        &context.sponsor_file,
+    )?;
+    let sponsor = &test.payer;
+    let app: Address = context.app_program.parse()?;
+    let authority = Address::find_program_address(&[b"measured_settlement_authority"], &app).0;
+    assert_ne!(authority, sponsor.pubkey());
+    let rpc = test.rpc();
+    let amount = 2_000_000;
+    let minimum = 1_000_000;
+    let keep_lamports = 1_000_000;
+    assert!(rpc.get_balance(sponsor.pubkey())? >= amount + keep_lamports + 100_000_000);
+    let vault = Address::new_from_array(SOL_INTERFACE);
+    let before_vault = rpc.get_balance(vault)?;
+    let before_authority = rpc.get_balance(authority)?;
+    assert_eq!(before_authority, 0);
+    let recipient = RingAddress {
+        recipient: test.owner.shielded_address()?,
+        ring_program_id: ring.program_id(),
+        list_salt: test.owner.list_salt(&ring.program_id())?,
+    };
+    let request_tag = ViewingHistory::new(test.keys.identity_viewing_pubkey(), 0)
+        .with_request_count(0)
+        .request_tag(&test.keys)?
+        .tag;
+    let prepared_at = Instant::now();
+    let descriptor = test.runtime.block_on(prepare_actual_output_descriptor(
+        &test.client,
+        ActualOutputDescriptorParams {
+            ring,
+            recipient: &recipient,
+            request_tag,
+            output_tree: tree,
+            asset: DepositAsset::Sol,
+            authority,
+            reservation_payer: sponsor.pubkey(),
+            minimum_output: minimum,
+            keep_lamports,
+            expiry_unix_ts: u32::MAX,
+        },
+    ))?;
+    let prepare_ms = prepared_at.elapsed().as_millis();
+    assert_eq!(rpc.get_balance(vault)?, before_vault);
+    assert_eq!(rpc.get_balance(authority)?, before_authority);
+    let direct = build_settle_actual_output_instruction(ActualOutputSettlementParams {
+        descriptor: &descriptor,
+        authority,
+        reservation_payer: sponsor.pubkey(),
+        asset: DepositAsset::Sol,
+        minimum_output: minimum,
+        keep_lamports,
+        expiry_unix_ts: u32::MAX,
+    })?;
+    let authority_index = direct
+        .accounts
+        .iter()
+        .position(|meta| meta.pubkey == authority)
+        .ok_or("settlement authority absent")?;
+    let sponsor_index = direct
+        .accounts
+        .iter()
+        .position(|meta| meta.pubkey == sponsor.pubkey())
+        .ok_or("reservation sponsor absent")?;
+    assert!(direct.accounts[authority_index].is_signer);
+    assert!(direct.accounts[sponsor_index].is_signer);
+    assert_eq!(authority_index - sponsor_index, 6);
+    let mut forwarded = direct.accounts;
+    forwarded[authority_index].is_signer = false;
+    let mut outer_accounts = vec![
+        AccountMeta::new_readonly(sponsor.pubkey(), true),
+        AccountMeta::new(authority, false),
+        AccountMeta::new_readonly(ring.program_id(), false),
+    ];
+    outer_accounts.append(&mut forwarded);
+    let via_app = Instruction {
+        program_id: app,
+        accounts: outer_accounts,
+        data: direct.data,
+    };
+    let funding = solana_system_interface::instruction::transfer(
+        &sponsor.pubkey(),
+        &authority,
+        amount + keep_lamports,
+    );
+    assert!(via_app
+        .accounts
+        .iter()
+        .all(|meta| meta.pubkey != test.owner.pubkey()));
+    let signature = land(rpc, sponsor, &[funding, via_app], &[sponsor], 1_400_000)?;
+    let slot = signature_slot(rpc, &signature)?;
+    let confirmed = rpc.client().get_transaction_with_config(
+        &signature,
+        RpcTransactionConfig {
+            encoding: Some(UiTransactionEncoding::Base64),
+            ..FINALIZED_ORIGIN_TRANSACTION_CONFIG
+        },
+    )?;
+    let EncodedTransaction::Binary(wire, _) = confirmed.transaction.transaction else {
+        return Err("settled transaction has no canonical wire".into());
+    };
+    let serialized_bytes = STANDARD.decode(wire)?.len();
+    let meta = confirmed
+        .transaction
+        .meta
+        .ok_or("settled transaction has no metadata")?;
+    let compute_units = Option::<u64>::from(meta.compute_units_consumed)
+        .ok_or("settled transaction has no compute metric")?;
+    let logs = Option::<Vec<String>>::from(meta.log_messages)
+        .ok_or("settled transaction has no invocation logs")?;
+    assert!(logs
+        .iter()
+        .any(|line| line.contains(&format!("Program {} invoke [2]", ring.program_id()))));
+    assert!(logs
+        .iter()
+        .any(|line| line.contains(&format!("Program {} invoke [3]", PROGRAM_ID_PUBKEY))));
+    assert_eq!(rpc.get_balance(authority)?, keep_lamports);
+    assert_eq!(rpc.get_balance(vault)? - before_vault, amount);
+    let wallet = test.scan()?;
+    let note = note_for(&wallet, SOL_MINT, amount)?;
+    check_measured_note(note, &test.owner)?;
+    let receipt = serde_json::json!({
+        "genesisHash": context.genesis_hash,
+        "ringProgram": context.ring_program,
+        "appProgram": context.app_program,
+        "settlementAuthorityPda": authority.to_string(),
+        "reservationSponsor": sponsor.pubkey().to_string(),
+        "protectedRecipientWallet": test.owner.pubkey().to_string(),
+        "signature": signature.to_string(),
+        "slot": slot.to_string(),
+        "amount": amount.to_string(),
+        "minimum": minimum.to_string(),
+        "authorityRetainedLamports": keep_lamports.to_string(),
+        "vaultBefore": before_vault.to_string(),
+        "vaultAfter": rpc.get_balance(vault)?.to_string(),
+        "measuredCommitment": hex::encode(note.utxo_hash),
+        "spendNullifier": hex::encode(note.nullifier),
+        "prepareMs": prepare_ms,
+        "serializedBytes": serialized_bytes,
+        "computeUnits": compute_units.to_string(),
+        "networkFeeLamports": meta.fee.to_string(),
+        "ringCpiDepth": 2,
+        "sppCpiDepth": 3,
+    });
+    fs::write(&context.evidence_file, serde_json::to_vec_pretty(&receipt)?)?;
+    println!("{}", serde_json::to_string(&receipt)?);
+    Ok(())
+}
+
+/// Exercise the same application PDA with classic SPL and the supported Token-2022
+/// configurations. The certificate binds a lower minimum; the Ring measures the
+/// amount that the preceding token transfer actually leaves in the PDA's ATA.
+#[test]
+#[ignore = "requires isolated Localnet, test token mints, genuine stock keys and the generic measured PDA forwarder SBF"]
+fn measured_pda_cpi_issue_tokens() -> Result<()> {
+    let context: PdaCpiFixture = read_json(Path::new(&env::var("RING_MEASURED_PDA_CONTEXT")?))?;
+    let asset_file = context
+        .asset_file
+        .as_ref()
+        .ok_or("missing PDA token assets")?;
+    let ring = CustomRing::new(context.ring_program.parse()?);
+    let tree: Address = context.tree.parse()?;
+    let test = TestClient::for_wallet(
+        &context.genesis_hash,
+        &context.network,
+        ring,
+        tree,
+        &context.owner_file,
+        &context.sponsor_file,
+    )?;
+    let sponsor = &test.payer;
+    let app: Address = context.app_program.parse()?;
+    let authority = Address::find_program_address(&[b"measured_settlement_authority"], &app).0;
+    assert_ne!(authority, sponsor.pubkey());
+    let rpc = test.rpc();
+    let recipient = RingAddress {
+        recipient: test.owner.shielded_address()?,
+        ring_program_id: ring.program_id(),
+        list_salt: test.owner.list_salt(&ring.program_id())?,
+    };
+    let mut results = Vec::new();
+    for (index, (asset, amount)) in assets(asset_file)?[1..]
+        .iter()
+        .copied()
+        .zip([2_300_u64, 2_600, 2_900])
+        .enumerate()
+    {
+        let token_program = asset.token_program.ok_or("expected SPL asset")?;
+        let source = asset
+            .ata(sponsor.pubkey(), authority)
+            .ok_or("missing PDA token account")?;
+        let inventory = asset
+            .ata(sponsor.pubkey(), sponsor.pubkey())
+            .ok_or("missing sponsor inventory")?;
+        let vault = asset.vault();
+        let mut setup = Vec::new();
+        if rpc
+            .client()
+            .get_account_with_commitment(&vault, CommitmentConfig::finalized())?
+            .value
+            .is_none()
+        {
+            setup.push(
+                CreateSplInterface {
+                    authority: sponsor.pubkey(),
+                    mint: asset.mint,
+                    token_program,
+                }
+                .instruction(),
+            );
+        }
+        setup.push(source.instruction());
+        finalized(rpc, &land(rpc, sponsor, &setup, &[sponsor], 300_000)?)??;
+        assert_eq!(asset.balance(rpc, source.address())?, 0);
+        let before_vault = asset.balance(rpc, vault)?;
+        let request_tag = ViewingHistory::new(test.keys.identity_viewing_pubkey(), 0)
+            .with_request_count(index as u64)
+            .request_tag(&test.keys)?
+            .tag;
+        let minimum = amount / 2;
+        let descriptor = test.runtime.block_on(prepare_actual_output_descriptor(
+            &test.client,
+            ActualOutputDescriptorParams {
+                ring,
+                recipient: &recipient,
+                request_tag,
+                output_tree: tree,
+                asset: DepositAsset::Spl(DepositSplAccounts {
+                    mint: asset.mint,
+                    user_token: source.address(),
+                    token_program,
+                }),
+                authority,
+                reservation_payer: sponsor.pubkey(),
+                minimum_output: minimum,
+                keep_lamports: 0,
+                expiry_unix_ts: u32::MAX,
+            },
+        ))?;
+        let direct = build_settle_actual_output_instruction(ActualOutputSettlementParams {
+            descriptor: &descriptor,
+            authority,
+            reservation_payer: sponsor.pubkey(),
+            asset: DepositAsset::Spl(DepositSplAccounts {
+                mint: asset.mint,
+                user_token: source.address(),
+                token_program,
+            }),
+            minimum_output: minimum,
+            keep_lamports: 0,
+            expiry_unix_ts: u32::MAX,
+        })?;
+        let authority_index = direct
+            .accounts
+            .iter()
+            .position(|meta| meta.pubkey == authority)
+            .ok_or("PDA authority absent")?;
+        let sponsor_index = direct
+            .accounts
+            .iter()
+            .position(|meta| meta.pubkey == sponsor.pubkey())
+            .ok_or("sponsor absent")?;
+        assert_eq!(authority_index - sponsor_index, 6);
+        assert!(direct.accounts[authority_index].is_signer);
+        assert!(direct.accounts[sponsor_index].is_signer);
+        let mut forwarded = direct.accounts;
+        forwarded[authority_index].is_signer = false;
+        let mut outer_accounts = vec![
+            AccountMeta::new_readonly(sponsor.pubkey(), true),
+            AccountMeta::new(authority, false),
+            AccountMeta::new_readonly(ring.program_id(), false),
+        ];
+        outer_accounts.append(&mut forwarded);
+        let via_app = Instruction {
+            program_id: app,
+            accounts: outer_accounts,
+            data: direct.data,
+        };
+        let funding = spl_token_2022_interface::instruction::transfer_checked(
+            &token_program,
+            &inventory.address(),
+            &asset.mint,
+            &source.address(),
+            &sponsor.pubkey(),
+            &[],
+            amount,
+            0,
+        )?;
+        assert!(via_app
+            .accounts
+            .iter()
+            .all(|meta| meta.pubkey != test.owner.pubkey()));
+        let signature = land(rpc, sponsor, &[funding, via_app], &[sponsor], 1_400_000)?;
+        let slot = signature_slot(rpc, &signature)?;
+        assert_eq!(asset.balance(rpc, source.address())?, 0);
+        assert_eq!(asset.balance(rpc, vault)? - before_vault, amount);
+        let wallet = test.scan()?;
+        let note = note_for(&wallet, asset.mint, amount)?;
+        check_measured_note(note, &test.owner)?;
+        results.push(serde_json::json!({
+            "asset": asset.name,
+            "mint": asset.mint.to_string(),
+            "amount": amount.to_string(),
+            "minimum": minimum.to_string(),
+            "signature": signature.to_string(),
+            "slot": slot.to_string(),
+            "source": source.address().to_string(),
+            "authority": authority.to_string(),
+            "sponsor": sponsor.pubkey().to_string(),
+            "measuredCommitment": hex::encode(note.utxo_hash),
+        }));
+    }
+    fs::write(&context.evidence_file, serde_json::to_vec_pretty(&results)?)?;
+    println!("{}", serde_json::to_string(&results)?);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoricalV5Fixture {
+    genesis_hash: String,
+    ring_program: String,
+    tree: String,
+    #[serde(flatten)]
+    network: Network,
+    owner_file: PathBuf,
+    payer_file: PathBuf,
+    settlement_signature: String,
+    evidence_file: PathBuf,
+}
+
+/// Recover a genuinely finalized format-5 settlement issued by the pinned
+/// historical program and withdraw it with the current client and original keys.
+#[test]
+#[ignore = "requires an isolated historical format-5 Localnet and its finalized issuance"]
+fn historical_v5_live_recover_and_exit() -> Result<()> {
+    let context: HistoricalV5Fixture =
+        read_json(Path::new(&env::var("RING_MEASURED_V5_CONTEXT")?))?;
+    let ring_program: Address = context.ring_program.parse()?;
+    let test = TestClient::for_wallet(
+        &context.genesis_hash,
+        &context.network,
+        CustomRing::new(ring_program),
+        context.tree.parse()?,
+        &context.owner_file,
+        &context.payer_file,
+    )?;
+    let signature: Signature = context.settlement_signature.parse()?;
+    let transaction = test.rpc().client().get_transaction_with_config(
+        &signature,
+        RpcTransactionConfig {
+            encoding: Some(UiTransactionEncoding::Json),
+            ..FINALIZED_ORIGIN_TRANSACTION_CONFIG
+        },
+    )?;
+    let EncodedTransaction::Json(raw) = transaction.transaction.transaction else {
+        return Err("historical settlement has no finalized JSON transaction".into());
+    };
+    let message = serde_json::to_value(&raw.message)?;
+    let keys = message["accountKeys"]
+        .as_array()
+        .ok_or("historical transaction has no account keys")?;
+    let instructions = message["instructions"]
+        .as_array()
+        .ok_or("historical transaction has no instructions")?;
+    let mut authentic_v5 = false;
+    for instruction in instructions {
+        let index = instruction["programIdIndex"]
+            .as_u64()
+            .ok_or("historical instruction lacks program index")? as usize;
+        if keys.get(index).and_then(serde_json::Value::as_str)
+            != Some(context.ring_program.as_str())
+        {
+            continue;
+        }
+        let data = instruction["data"]
+            .as_str()
+            .ok_or("historical Ring instruction lacks data")?;
+        let wire = bs58::decode(data).into_vec()?;
+        authentic_v5 |= wire.get(1) == Some(&5);
+    }
+    assert!(
+        authentic_v5,
+        "the finalized Ring settlement was not format 5"
+    );
+    eprintln!("historical format 5 wire confirmed");
+    let wallet = test.scan()?;
+    eprintln!("historical note scan completed");
+    let note = note_for(&wallet, SOL_MINT, 2_000_000)?;
+    check_measured_note(note, &test.owner)?;
+    let commitment = hex::encode(note.utxo_hash);
+    let exit = test.exit(
+        Asset {
+            name: "SOL",
+            mint: SOL_MINT,
+            token_program: None,
+        },
+        note,
+        2_000_000,
+    )?;
+    let cold = test.scan()?;
+    assert!(!funding_notes(&cold).any(|other| other.utxo_hash == note.utxo_hash));
+    let receipt = serde_json::json!({
+        "genesisHash": context.genesis_hash,
+        "ringProgram": context.ring_program,
+        "historicalSettlementSignature": context.settlement_signature,
+        "historicalFormat": 5,
+        "measuredCommitment": commitment,
+        "withdrawal": exit,
+    });
+    fs::write(&context.evidence_file, serde_json::to_vec_pretty(&receipt)?)?;
+    println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
 }

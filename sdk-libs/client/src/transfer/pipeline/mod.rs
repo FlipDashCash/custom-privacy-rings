@@ -47,7 +47,8 @@ use spr_keypair::{
 use spr_program::instruction::TransactInterfaceTransferAccounts;
 use spr_transaction::{
     instructions::transact::{
-        ConfidentialTransaction, SettlementTransfer, SppProofInputs, SppProofOutputUtxo,
+        ConfidentialTransaction, PrivateTxHash, SettlementTransfer, SppProofInputs,
+        SppProofOutputUtxo,
     },
     utxo::SppProofInputUtxo,
     ShieldedKeys, TransactionError,
@@ -702,6 +703,8 @@ pub(crate) struct Assembled {
     spp: Spp,
     /// Hashed as the program rebuilds it.
     public_input_hash: [u8; 32],
+    /// Only the no-spend measured certificate substitutes its settlement intent.
+    measured_address_chain: Option<[u8; 32]>,
     /// Zero off the anonymous frame.
     party_identities: [[u8; 32]; ANONYMOUS_PARTIES],
     /// The statement's sender identity, zero where the rail names none.
@@ -1278,25 +1281,8 @@ impl Unwitnessed<'_> {
             | RailAuthorization::Delegate
             | RailAuthorization::AnonymousDelegate => [0; 32],
         };
-        let signers = SignerSet::new(
-            frame.accounts.owner_signers.iter().map(Address::as_array),
-            parsed.audit_stream().key.signer_slots(),
-        )?;
-        let public_input_hash = parsed
-            .transfer_statement(TransferBinding {
-                ring_id: &frame.ring_id,
-                auditor_pubkey: auditor.as_bytes(),
-                sender: &sender,
-                delegate_asset: &frame.delegate_asset,
-                signers,
-                party_identities: &party_identities,
-                roots: &frame.policy.roots(),
-                public_assets: &frame.public_assets,
-                public_amounts: &frame.public_amount_fields,
-                public_gross: &frame.public_gross,
-                withdrawal_hash: &frame.policy.withdrawal_hash()?,
-            })?
-            .hash()?;
+        let public_input_hash =
+            transfer_statement_hash(&frame, &auditor, &sender, &party_identities)?;
         let bound = BoundState {
             roots: frame
                 .policy
@@ -1316,6 +1302,7 @@ impl Unwitnessed<'_> {
             auditor,
             spp,
             public_input_hash,
+            measured_address_chain: None,
             party_identities,
             sender,
             voucher,
@@ -1343,7 +1330,79 @@ impl Assembled {
     }
 }
 
+fn transfer_statement_hash(
+    frame: &Frame,
+    auditor: &X25519Pubkey,
+    sender: &[u8; 32],
+    party_identities: &[[u8; 32]; ANONYMOUS_PARTIES],
+) -> Result<[u8; 32], RingError> {
+    let parsed = ParsedTransact::new(frame.parts.data()?)?;
+    let signers = SignerSet::new(
+        frame.accounts.owner_signers.iter().map(Address::as_array),
+        parsed.audit_stream().key.signer_slots(),
+    )?;
+    Ok(parsed
+        .transfer_statement(TransferBinding {
+            ring_id: &frame.ring_id,
+            auditor_pubkey: auditor.as_bytes(),
+            sender,
+            delegate_asset: &frame.delegate_asset,
+            signers,
+            party_identities,
+            roots: &frame.policy.roots(),
+            public_assets: &frame.public_assets,
+            public_amounts: &frame.public_amount_fields,
+            public_gross: &frame.public_gross,
+            withdrawal_hash: &frame.policy.withdrawal_hash()?,
+        })?
+        .hash()?)
+}
+
 impl Assembled {
+    /// Rebind only the validated no-input certificate, before its Ring proof.
+    pub(crate) fn bind_measured_intent(
+        &mut self,
+        intent_hash: [u8; 32],
+        private_tx_blinding: [u8; 32],
+    ) -> Result<(), RingError> {
+        if intent_hash == [0; 32] || self.measured_address_chain.is_some() {
+            return Err(CustomRingError::InvalidSettlementAccounts.into());
+        }
+        let [change, output] = self.frame.parts.outputs.as_slice() else {
+            return Err(CustomRingError::InvalidSettlementAccounts.into());
+        };
+        let output_hashes = [change.hash, output.hash];
+        let address_chain = [intent_hash];
+        self.frame.parts.private_tx_hash = PrivateTxHash {
+            input_hashes: &[],
+            output_hashes: &output_hashes,
+            address_nullifiers: Some(&address_chain),
+            blinding: &private_tx_blinding,
+        }
+        .hash()?;
+        self.measured_address_chain = Some(intent_hash);
+        // The no-spend certificate carries an inactive voucher, but the circuit
+        // verifies its signature over the final private transaction hash.
+        // Re-sign after binding the measured intent, as the TypeScript path does.
+        let withdrawal_hash = self.frame.policy.withdrawal_hash()?;
+        self.voucher = Vouch {
+            voucher: None,
+            message: VouchMessage {
+                ring_id: &self.frame.ring_id,
+                private_tx_hash: &self.frame.parts.private_tx_hash,
+                withdrawal_hash: &withdrawal_hash,
+            },
+        }
+        .sign()?;
+        self.public_input_hash = transfer_statement_hash(
+            &self.frame,
+            &self.auditor,
+            &self.sender,
+            &self.party_identities,
+        )?;
+        Ok(())
+    }
+
     async fn prove<P: AsyncRpc, I: RingIndexerBackend>(
         self,
         client: &RingClient<P, I>,

@@ -51,6 +51,11 @@ import {
 } from "../../src/state/actual-output-recovery.js";
 import { ringProofInput } from "../../src/operations/workflow/selection.js";
 import { RingInstructionTag } from "../../src/protocol/transaction/instruction-tag.js";
+import { hashMeasuredSettlementIntent } from "../../src/protocol/transaction/measured-intent.js";
+import {
+  checkMeasuredCommitments,
+  measuredDepositOutput,
+} from "../../src/protocol/transaction/measured-deposit.js";
 import { RingTransactData, taggedX25519 } from "../../src/protocol/transaction/transact.js";
 import { ringPolicyPda } from "../../src/protocol/pda/index.js";
 import { AnonymousSync } from "../../src/state/anonymous-sync.js";
@@ -135,6 +140,7 @@ async function fixture(
     ),
   );
   if (asset !== SOL_MINT) {
+    ring.accounts.set(asset, ownedAccount(SPL_TOKEN_PROGRAM_ID, new Uint8Array(82)));
     const data = new Writer()
       .u8(StateDiscriminator.splAssetRegistry, "discriminator")
       .bytes(new Uint8Array(7))
@@ -211,7 +217,12 @@ async function fixture(
       }),
     },
   } as const;
-  const deposit = await prepareActualOutputDescriptor(params).finally(() => original.destroy());
+  const deposit = await prepareActualOutputDescriptor({
+    ...params,
+    minimumOutput: ACTUAL_AMOUNT,
+    keepLamports: 0n,
+    expiryUnixTs: 0xffff_ffff,
+  }).finally(() => original.destroy());
   const data = RingTransactData.parse(deposit.certificate.subarray(1), "anonymous");
   const value = new Uint8Array(32);
   new DataView(value.buffer).setBigUint64(24, ACTUAL_AMOUNT);
@@ -300,6 +311,8 @@ async function fixture(
     authority: ring.authority,
     reservationPayer: ring.authority,
     minimumOutput: ACTUAL_AMOUNT,
+    keepLamports: 0n,
+    expiryUnixTs: deposit.expiryUnixTs,
     ...(asset === SOL_MINT ? {} : { sourceTokenAccount, tokenProgram: SPL_TOKEN_PROGRAM_ID }),
   });
   const sourcePrefix = [TREE, ring.authority, auth, SHIELDED_POOL_PROGRAM_ID];
@@ -489,6 +502,7 @@ describe("canonical actual-output recovery", () => {
         inputs: [],
         entries: [],
         outputCommitments: [slot.outputContext.hash],
+        measuredOwnerOpening: "verified",
         payloadErrors: [],
         outputs: [
           {
@@ -512,10 +526,113 @@ describe("canonical actual-output recovery", () => {
     });
   });
 
+  it("checks certified and effective public commitments for keyed and zero-key notes", async () => {
+    for (const recipientKey of ["enrolled", "zero"] as const) {
+      const { row, slot, canonical, ring } = await fixture(SOL_MINT, recipientKey);
+      const event = measuredDepositOutput(slot.payload);
+      expect(event).toBeDefined();
+      if (event === undefined) throw new Error("missing measured event");
+      expect(() => checkMeasuredCommitments(event, slot.outputContext)).not.toThrow();
+      const audited = await openActualOutputForAuditor({
+        transaction: row,
+        solanaRpc: recoveryClient(row, canonical).client.solanaRpc,
+        auditor: ring.auditor,
+      });
+      expect(audited?.ownerOpening).toBe(recipientKey === "zero" ? "verified" : "unresolved");
+    }
+  });
+
+  it("rejects inconsistent amount, asset, tree, ring, owner, marker and output hash", async () => {
+    const { slot, data } = await fixture();
+    const event = measuredDepositOutput(slot.payload);
+    expect(event).toBeDefined();
+    if (event === undefined) throw new Error("missing measured event");
+    const changed = (value: Uint8Array) => {
+      const copy = value.slice() as Bytes32;
+      copy[31] = (copy[31] ?? 0) ^ 1;
+      return copy;
+    };
+    const changedHash = changed(slot.outputContext.hash);
+    const cases = [
+      { event: { ...event, amount: ACTUAL_AMOUNT + 1n }, context: slot.outputContext },
+      { event: { ...event, asset: randomAddress() }, context: slot.outputContext },
+      { event: { ...event, ringProgramId: randomAddress() }, context: slot.outputContext },
+      {
+        event: { ...event, ownerUtxoHash: changed(event.ownerUtxoHash) },
+        context: slot.outputContext,
+      },
+      { event: { ...event, ringDataHash: small(1) }, context: slot.outputContext },
+      { event: { ...event, dataHash: small(1) }, context: slot.outputContext },
+      { event, context: { ...slot.outputContext, treeId: slot.outputContext.treeId + 1 } },
+      { event, context: { ...slot.outputContext, hash: changedHash } },
+    ];
+    for (const candidate of cases)
+      expect(() => checkMeasuredCommitments(candidate.event, candidate.context)).toThrow(
+        expect.objectContaining({ code: "RING_ORIGIN_DECODE" }),
+      );
+
+    const encrypted = event.encrypted.ciphertext.slice();
+    const descriptorHash = itemAt(data.outputs, 1).hash;
+    let descriptorAt = -1;
+    for (let index = 0; index <= encrypted.length - descriptorHash.length; index++) {
+      if (equalBytes(encrypted.subarray(index, index + descriptorHash.length), descriptorHash)) {
+        descriptorAt = index;
+        break;
+      }
+    }
+    expect(descriptorAt).toBeGreaterThan(0);
+    encrypted[descriptorAt] = (encrypted[descriptorAt] ?? 0) ^ 1;
+    expect(() =>
+      checkMeasuredCommitments(
+        { ...event, encrypted: { ...event.encrypted, ciphertext: encrypted } },
+        slot.outputContext,
+      ),
+    ).toThrow(expect.objectContaining({ code: "RING_ORIGIN_DECODE" }));
+  });
+
+  it("rejects a finalized-looking event whose public hash does not match its measured note", async () => {
+    const { row, slot, canonical, ring } = await fixture();
+    const changedHash = slot.outputContext.hash.slice() as Bytes32;
+    changedHash[31] = (changedHash[31] ?? 0) ^ 1;
+    const altered = structuredClone(canonical);
+    const emitted = itemAt(itemAt(altered.meta.innerInstructions, 1).instructions, 1);
+    const bytes = Uint8Array.from(encodeBase58.encode(emitted.data));
+    bytes[42] = (bytes[42] ?? 0) ^ 1;
+    emitted.data = base58.decode(bytes);
+    const indexed = {
+      ...row,
+      outputSlots: [{ ...slot, outputContext: { ...slot.outputContext, hash: changedHash } }],
+    };
+    await expect(
+      openActualOutputForAuditor({
+        transaction: indexed,
+        solanaRpc: recoveryClient(indexed, altered).client.solanaRpc,
+        auditor: ring.auditor,
+      }),
+    ).rejects.toMatchObject({ code: "RING_ORIGIN_DECODE" });
+  });
+
   it("recovers a finalized measured deposit through both synchronization paths and reconciles its nullifier after spending", async () => {
-    const { row, slot, canonical, ring, data } = await fixture();
+    const { row, slot, canonical, ring, data, deposit } = await fixture();
     expect(ring.ringRequests.map((request) => request.kind)).toEqual(["transfer"]);
     expect(ring.sppCalls).toHaveLength(0);
+    const [proofRequest] = ring.ringRequests;
+    if (proofRequest?.kind !== "transfer") throw new Error("missing certificate proof");
+    expect(proofRequest.addressChain).toEqual(
+      hashMeasuredSettlementIntent({
+        ringProgramId: ring.ringProgramId,
+        authority: ring.authority,
+        source: ring.authority,
+        asset: { kind: "sol" },
+        outputTree: deposit.outputTree,
+        reservationPayer: deposit.reservationPayer,
+        minimumOutput: deposit.minimumOutput,
+        keepLamports: deposit.keepLamports,
+        expiryUnixTs: deposit.expiryUnixTs,
+      }),
+    );
+    expect(proofRequest.privateTxHash).toEqual(data.privateTxHash);
+    expect(data.expiryUnixTs).toBe(deposit.expiryUnixTs);
     expect(data.sppProof.every((byte) => byte === 0)).toBe(true);
     expect(data.proof.some((byte) => byte !== 0)).toBe(true);
     const { client, indexer, getTransaction } = recoveryClient(row, canonical);

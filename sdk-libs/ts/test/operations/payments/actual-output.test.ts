@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { AccountRole, getProgramDerivedAddress } from "@solana/kit";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { initializePoseidon } from "@heliuslabs/spr";
 
 import {
   NO_UTXO_ROOT,
@@ -14,12 +15,15 @@ import {
 } from "@heliuslabs/spr/interface";
 import {
   concatBytes,
+  privateTxHash,
   Reader,
   SYSTEM_PROGRAM,
   nullifierPdaAddress,
   ringAuthAddress,
   splInterfaceWithBump,
   treeAddress,
+  ZERO_32,
+  type RingDepositOutput,
 } from "@heliuslabs/spr/internal";
 import { ShieldedPublicKey } from "@heliuslabs/spr/keypair";
 import { ProofInputUtxo, SOL_MINT, type SppProofInputs } from "@heliuslabs/spr/transaction";
@@ -35,9 +39,12 @@ import {
   compactMeasuredCertificate,
   parseMeasuredCertificate,
   PLAIN_GROTH16_PROOF_LENGTH,
+  taggedX25519,
   type RingTransactData,
 } from "../../../src/protocol/transaction/transact.js";
+import { checkMeasuredInvocation } from "../../../src/protocol/transaction/measured-deposit.js";
 import { ringFrame, ringInstructionData } from "../../helpers/ring-frame.js";
+import { hashMeasuredSettlementIntent } from "../../../src/protocol/transaction/measured-intent.js";
 import { filled, randomAddress, TREE } from "../../helpers/ring-pipeline.js";
 
 function measuredFrame(leg: InterfaceTransfer, withRecords: boolean): RingTransactData {
@@ -85,6 +92,9 @@ const descriptor: ActualOutputDescriptor = {
   ringProgramId: randomAddress(),
   asset: randomAddress(),
   outputTree: TREE,
+  minimumOutput: (1n << 53n) + 3n,
+  keepLamports: 0n,
+  expiryUnixTs: 0xffff_ffff,
   registries: [randomAddress()],
   ownerUtxoHash: filled(7),
   privateTxBlinding: filled(9),
@@ -99,7 +109,37 @@ const request = {
   ...funding,
   ...tokenSource,
   minimumOutput: (1n << 53n) + 3n,
+  keepLamports: 0n,
+  expiryUnixTs: 0xffff_ffff,
 };
+
+beforeAll(async () => {
+  await initializePoseidon();
+  const frame = measuredFrame({ kind: "splDeposit", amount: 1n, splInterfaceBump: 39 }, false);
+  const intentHash = hashMeasuredSettlementIntent({
+    ringProgramId: descriptor.ringProgramId,
+    authority: descriptor.authority,
+    source: descriptor.sourceTokenAccount!,
+    asset: { kind: "spl", mint: descriptor.asset, tokenProgram: descriptor.tokenProgram! },
+    outputTree: descriptor.outputTree,
+    reservationPayer: descriptor.reservationPayer,
+    minimumOutput: descriptor.minimumOutput,
+    keepLamports: descriptor.keepLamports,
+    expiryUnixTs: descriptor.expiryUnixTs,
+  });
+  Object.assign(descriptor, {
+    certificate: ringInstructionData({
+      ...frame,
+      expiryUnixTs: descriptor.expiryUnixTs,
+      privateTxHash: privateTxHash({
+        inputHashes: [ZERO_32],
+        outputHashes: frame.outputs.map((output) => output.hash),
+        addressNullifiers: [intentHash],
+        blinding: descriptor.privateTxBlinding,
+      }),
+    }),
+  });
+});
 
 /** Synthetic Groth16 bytes exercise transport only. */
 function rustVector(asset: "spl" | "sol") {
@@ -167,17 +207,55 @@ describe("runtime amount deposits", () => {
     rustVector("spl");
   });
 
-  it("rebuilds the Rust v5 SOL settlement from its PR45 amount-one recovery frame", async () => {
+  it("decodes a historical Rust v5 settlement and certificate for finalized recovery", () => {
+    const vector = rustVector("sol");
+    const data = parseMeasuredCertificate(vector.descriptor.certificate);
+    const event: RingDepositOutput = {
+      ownerUtxoHash: vector.descriptor.ownerUtxoHash,
+      asset: SOL_MINT,
+      amount: vector.minimumOutput,
+      ringProgramId: descriptor.ringProgramId,
+      ringDataHash: Uint8Array.of(
+        ...new Uint8Array(24),
+        ...new TextEncoder().encode("CRADNOTE"),
+      ) as Bytes32,
+      encrypted: {
+        txViewingPublicKey: taggedX25519(data.txViewingU),
+        salt: data.salt,
+        ciphertext: concatBytes(
+          new TextEncoder().encode("CRADNOTE"),
+          Uint8Array.of(1),
+          vector.descriptor.certificate,
+        ),
+      },
+    };
+    expect(() => checkMeasuredInvocation(vector.settlement, event)).not.toThrow();
+    const future = vector.settlement.slice();
+    future[1] = 7;
+    expect(() => checkMeasuredInvocation(future, event)).toThrow();
+  });
+
+  it("keeps the Rust v5 SOL frame decodable but refuses legacy unbound issuance", async () => {
     const vector = rustVector("sol");
     const { sourceTokenAccount: _source, tokenProgram: _program, ...solDescriptor } = descriptor;
-    const instruction = await buildSettleActualOutputInstruction({
-      descriptor: { ...solDescriptor, ...vector.descriptor, asset: SOL_MINT },
-      authority: request.authority,
-      reservationPayer: request.reservationPayer,
-      minimumOutput: vector.minimumOutput,
-      keepLamports: vector.keepLamports,
-    });
-    expect(instruction.data).toEqual(vector.settlement);
+    const expiryUnixTs = parseMeasuredCertificate(vector.descriptor.certificate).expiryUnixTs;
+    await expect(
+      buildSettleActualOutputInstruction({
+        descriptor: {
+          ...solDescriptor,
+          ...vector.descriptor,
+          asset: SOL_MINT,
+          minimumOutput: vector.minimumOutput,
+          keepLamports: vector.keepLamports,
+          expiryUnixTs,
+        },
+        authority: request.authority,
+        reservationPayer: request.reservationPayer,
+        minimumOutput: vector.minimumOutput,
+        keepLamports: vector.keepLamports,
+        expiryUnixTs,
+      }),
+    ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT" });
   });
 
   it("encodes the canonical SPL wire and account roster", async () => {
@@ -190,7 +268,7 @@ describe("runtime amount deposits", () => {
     if (data === undefined) throw new Error("missing settlement data");
     const tree = treeAddress(0);
     const slot = ProofInputUtxo.address(ShieldedPublicKey.fromPda(owner), descriptor.ownerUtxoHash);
-    expect(data.subarray(0, 2)).toEqual(Uint8Array.of(67, 5));
+    expect(data.subarray(0, 2)).toEqual(Uint8Array.of(67, 6));
     expect(new DataView(Uint8Array.from(data).buffer).getBigUint64(2, true)).toBe(
       request.minimumOutput,
     );

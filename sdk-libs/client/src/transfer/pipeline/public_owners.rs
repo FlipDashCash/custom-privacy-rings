@@ -25,6 +25,7 @@ pub struct PublicOwners<'a> {
     /// In declared order, the order of their ring outputs.
     pub(super) payments: Vec<AnonymousPayment>,
     tags: Option<TransferTags>,
+    measured_expiry_unix_ts: Option<u32>,
 }
 
 pub type PublicOwnerTransfer<'a> = RingTransfer<PublicOwners<'a>>;
@@ -54,6 +55,7 @@ impl<'a> RingTransfer<Owner<'a>> {
                 zero_key_change: false,
                 payments: Vec::new(),
                 tags: None,
+                measured_expiry_unix_ts: None,
             },
             list_salts: self.list_salts,
             ring_salt: self.ring_salt,
@@ -84,6 +86,12 @@ impl RingTransfer<PublicOwners<'_>> {
     #[must_use = "use the updated transfer"]
     pub fn with_tags(mut self, tags: TransferTags) -> Self {
         self.rail.tags = Some(tags);
+        self
+    }
+
+    /// Internal certificate-only expiry. Applied before the external data is sealed.
+    pub(crate) fn with_measured_expiry(mut self, expiry_unix_ts: u32) -> Self {
+        self.rail.measured_expiry_unix_ts = Some(expiry_unix_ts);
         self
     }
 
@@ -184,7 +192,7 @@ impl PublicOwners<'_> {
             Some(shape) => shape,
             None => canonical_shape(&transaction, sender)?,
         };
-        OutputSeal {
+        let mut sealed = OutputSeal {
             keys: self.owner.sender,
             sender,
             auditor: config.auditor_pubkey,
@@ -192,7 +200,11 @@ impl PublicOwners<'_> {
             shape,
             program_salt,
         }
-        .seal(transaction)
+        .seal(transaction)?;
+        if let Some(expiry) = self.measured_expiry_unix_ts {
+            sealed.proof_inputs.external_data.expiry_unix_ts = u64::from(expiry);
+        }
+        Ok(sealed)
     }
 }
 
@@ -222,6 +234,7 @@ impl RingTransfer<PublicOwners<'_>> {
         &self,
         client: &crate::RingClient<P, I>,
         asset: spr_transaction::Mint,
+        intent_hash: [u8; 32],
     ) -> Result<crate::actual_output::MeasuredCertificate, RingError> {
         use crate::FrameEncode;
         use bytemuck::Zeroable;
@@ -289,8 +302,9 @@ impl RingTransfer<PublicOwners<'_>> {
         // Exporting a private transaction blinding is safe only after the
         // dummy-only check above: this descriptor has no funded input to reveal.
         let private_tx_blinding = frame.proof_inputs.private_tx_blinding()?;
-        let registries = assembled.config.root_registries(read).collect();
         let output_tree = frame.accounts.output_tree;
+        assembled.bind_measured_intent(intent_hash, private_tx_blinding)?;
+        let registries = assembled.config.root_registries(read).collect();
         let proof = {
             let request = assembled.request()?;
             request.prove(client).await?

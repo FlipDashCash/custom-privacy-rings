@@ -12,6 +12,8 @@ for a separate Rust holder to exit. With the native fixture enabled, the Rust
 issuer leaves the same four asset profiles with a separate TypeScript holder,
 and the test qualifies both signed Ring RPC reads and independent exits for
 those deposits. Both clients recover the zero-key note as exposed if spent.
+The positive-transfer-fee fixture mint is rejected by the measured SDK before
+proof generation; stock SPP cannot credit its requested amount exactly.
 
 ## Build and start the fixture
 
@@ -116,6 +118,10 @@ RING_MEASURED_RUST_CONTEXT=/absolute/path/to/native-owner-context.json \
   cargo +1.98.1 test --locked -p zolana-ring-client --all-features \
   --test measured_issuance_live native_issue -- --ignored --exact --nocapture
 ```
+
+Enroll the separate native-only holder through the Ring's configured enrollment
+writer before switching providers; issuance alone does not enroll a spend key.
+The TypeScript harness enrolls its Rust recipient before its blackout switch.
 
 Run the TypeScript test from the repository root with the Localnet KMS endpoint
 and the operator manifest's policy signer reference. The reference contains the

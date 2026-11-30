@@ -1,12 +1,18 @@
 import {
   Reader,
   EncryptedScheme,
+  addressBytes,
   concatBytes,
   decodeRingDepositOutput,
   equalBytes,
+  hashBytes,
+  poseidon,
   readOutputFrame,
+  ZERO_32,
   type RingDepositOutput,
 } from "@heliuslabs/spr/internal";
+import { treeIdField, UTXO_DOMAIN, type Bytes32 } from "@heliuslabs/spr/interface";
+import { assetField } from "@heliuslabs/spr/transaction";
 import { RingError } from "../error.js";
 import { ACTUAL_OUTPUT_FORMAT, RingInstructionTag } from "./instruction-tag.js";
 import { compactMeasuredCertificate, parseMeasuredCertificate, taggedX25519 } from "./transact.js";
@@ -50,12 +56,54 @@ export function measuredDescriptor(event: RingDepositOutput) {
   };
 }
 
+/** Independently rebuild both commitments from the public certified owner hash. */
+export function checkMeasuredCommitments(
+  event: RingDepositOutput,
+  context: Readonly<{ treeId: number; hash: Bytes32 }>,
+): void {
+  if (event.dataHash !== undefined || !equalBytes(event.ringDataHash, DOMAIN) || event.amount <= 0n)
+    throw invalidMeasuredDeposit();
+  const { output } = measuredDescriptor(event);
+  try {
+    const ringId = hashBytes(addressBytes(event.ringProgramId));
+    const tree = treeIdField(context.treeId);
+    const asset = assetField(event.asset);
+    const utxoHash = (amount: bigint, ringDataHash: Bytes32): Bytes32 =>
+      poseidon([
+        u64Field(BigInt(UTXO_DOMAIN)),
+        tree,
+        asset,
+        u64Field(amount),
+        ZERO_32,
+        poseidon([ringDataHash, ringId]),
+        event.ownerUtxoHash,
+      ]) as Bytes32;
+    if (
+      !equalBytes(utxoHash(1n, ZERO_32), output.hash) ||
+      !equalBytes(utxoHash(event.amount, DOMAIN as Bytes32), context.hash)
+    )
+      throw invalidMeasuredDeposit();
+  } catch {
+    throw invalidMeasuredDeposit();
+  }
+}
+
+function u64Field(value: bigint): Bytes32 {
+  if (value < 0n || value > 0xffff_ffff_ffff_ffffn) throw invalidMeasuredDeposit();
+  const field = new Uint8Array(32);
+  new DataView(field.buffer).setBigUint64(24, value);
+  return field as Bytes32;
+}
+
 /** Bind the recovery body and actual amount to the direct measured-settlement invocation. */
 export function checkMeasuredInvocation(instruction: Uint8Array, event: RingDepositOutput): void {
   const reader = new Reader(instruction);
+  const tag = reader.u8("tag");
+  const format = reader.u8("format");
   if (
-    reader.u8("tag") !== RingInstructionTag.settleActualOutput ||
-    reader.u8("format") !== ACTUAL_OUTPUT_FORMAT
+    tag !== RingInstructionTag.settleActualOutput ||
+    // Historical finalized v5 notes remain recoverable; new issuance uses v6 only.
+    (format !== ACTUAL_OUTPUT_FORMAT && format !== 5)
   )
     throw invalidMeasuredDeposit();
   const minimumOutput = reader.u64("minimumOutput");

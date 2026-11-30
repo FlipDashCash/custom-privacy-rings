@@ -2803,6 +2803,51 @@ impl zolana_ring_client::TransactionOrigin for MeasuredOrigin<'_> {
 }
 
 #[tokio::test]
+async fn historical_v5_measured_deposit_recovers_from_finalized_origin() {
+    let owner = keypair(47);
+    let keys = RotatingRingKeys::new(&owner).unwrap();
+    let address = keys.address().unwrap();
+    let auditor = spr_keypair::X25519Keypair::from_bytes(&[0x33; 32]);
+    let amount = (1 << 53) + 3;
+    let mut fixture = measured::deposit(RING, &address, auditor.pubkey(), USDC.asset, amount, 19);
+    let caller = &mut fixture.canonical["transaction"]["message"]["instructions"][0]["data"];
+    let mut wire = bs58::decode(caller.as_str().unwrap()).into_vec().unwrap();
+    assert_eq!(
+        wire[1],
+        custom_ring_interface::actual_output::ACTUAL_OUTPUT_FORMAT
+    );
+    wire[1] = 5;
+    *caller = serde_json::json!(bs58::encode(wire).into_string());
+    let origins = zolana_ring_client::ConfirmedRingOrigins {
+        signature: fixture.row.tx_signature,
+        ring: RING,
+        transaction: serde_json::from_value(fixture.canonical.clone()).unwrap(),
+    }
+    .read_finalized()
+    .unwrap();
+    assert_eq!(
+        origins[&0].event.kind(),
+        zolana_ring_client::ConfirmedEventKind::MeasuredDeposit
+    );
+    let indexer = Indexer::default();
+    indexer.publish(fixture.row.clone());
+    let history = ViewingHistory::new(address.viewing_pubkey, 0).with_ring(RING, None);
+    let mut wallet = AnonymousWallet::new(history);
+    let source = MeasuredOrigin(&fixture);
+    let sources = RingWalletSources {
+        indexer: &indexer,
+        origin: &source,
+    };
+    let scan = AnonymousSync::new(&keys, &assets())
+        .fetch_wallet_with_sources(&sources, &wallet)
+        .await
+        .unwrap();
+    assert_eq!(scan.utxos.len(), 1);
+    wallet.absorb(scan).unwrap();
+    assert_eq!(wallet.notes()[0].utxo.amount, amount);
+}
+
+#[tokio::test]
 async fn measured_deposit_requires_finalized_origin_and_reconciles_the_native_nullifier() {
     let owner = keypair(47);
     let keys = RotatingRingKeys::new(&owner).unwrap();
@@ -3055,6 +3100,11 @@ fn the_measured_reservation_keeps_its_ordinal_outside_ring_history() {
         17,
         19,
     );
+    // Historical V5 reservations retain their global SPP event ordinal.
+    let caller = &mut fixture.canonical["transaction"]["message"]["instructions"][0]["data"];
+    let mut wire = bs58::decode(caller.as_str().unwrap()).into_vec().unwrap();
+    wire[1] = 5;
+    *caller = serde_json::json!(bs58::encode(wire).into_string());
     let reservation = TransactIxData {
         expiry_unix_ts: u64::MAX,
         private_tx_hash: [0; 32],

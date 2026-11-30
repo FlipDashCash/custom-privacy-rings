@@ -86,7 +86,6 @@ const ZERO_HASH = new Uint8Array(32);
 const MEASURED_HASH = new Uint8Array(32);
 MEASURED_HASH.set(RECORD_TAG, 24);
 const RING_SETTLEMENT_ERROR = { InstructionError: [1n, { Custom: 8242n }] };
-const SPP_SETTLEMENT_ERROR = { InstructionError: [1n, { Custom: 7010n }] };
 const SPP_RESERVATION_EXISTS = { InstructionError: [1n, { Custom: 7043n }] };
 
 type Endpoints = Readonly<{ rpcUrl: string; indexerUrl: string; proverUrl: string }>;
@@ -367,6 +366,9 @@ async function seedHolderDeposit(
     depositor,
     recipient,
     asset: asset.mint,
+    minimumOutput: amount,
+    keepLamports: spl === undefined ? keepLamports : 0n,
+    expiryUnixTs: 0xffff_ffff,
     ...(spl === undefined
       ? {}
       : { splTokenAccount: spl.execution, splTokenProgram: spl.tokenProgram }),
@@ -376,9 +378,10 @@ async function seedHolderDeposit(
     authority: depositor.address,
     reservationPayer: payer.address,
     minimumOutput: amount,
+    expiryUnixTs: descriptor.expiryUnixTs,
     ...(spl === undefined
       ? { keepLamports }
-      : { sourceTokenAccount: spl.execution, tokenProgram: spl.tokenProgram }),
+      : { keepLamports: 0n, sourceTokenAccount: spl.execution, tokenProgram: spl.tokenProgram }),
   });
   const vault = spl === undefined ? SOL_INTERFACE : (await splInterfaceWithBump(asset.mint))[0];
   const beforeVault = await balance(client, vault, asset);
@@ -601,7 +604,21 @@ async function checkRingRpcHistory(
     )
     .toBe(deposits.length);
   const utxos = await ringRpc.getAuditedUtxos(auditedQuery);
-  const activity = await ringRpc.getWalletActivity(query);
+  const firstActivityPage = await ringRpc.getWalletActivity({ ...query, limit: 100n });
+  const activityItems = [...firstActivityPage.items];
+  let activityCursor = firstActivityPage.cursor;
+  for (let page = 0; activityCursor !== undefined; page++) {
+    if (page >= 100) throw new Error("wallet activity exceeded 100 pages");
+    const next = await ringRpc.getWalletActivity({
+      ...query,
+      cursor: activityCursor,
+      limit: 100n,
+    });
+    activityItems.push(...next.items);
+    if (next.cursor !== undefined && Buffer.from(next.cursor).equals(Buffer.from(activityCursor)))
+      throw new Error("wallet activity repeated its pagination cursor");
+    activityCursor = next.cursor;
+  }
   const status = await ringRpc.getWalletStatus(query);
   expect(status.enrollment).toBe("applied");
   for (const [index, deposit] of deposits.entries()) {
@@ -611,7 +628,7 @@ async function checkRingRpcHistory(
       utxoHash: commitment,
       utxo: { amount, mint: asset.mint, ringDataHash: MEASURED_HASH },
     });
-    const item = activity.items.find((entry) => entry.signature === signature);
+    const item = activityItems.find((entry) => entry.signature === signature);
     expect(item?.view).toMatchObject({ role: "recipient", withdrawals: [] });
     expect(item?.view.outputs).toHaveLength(1);
     expect(item?.view.outputs[0]?.outputContext.hash).toEqual(commitment);
@@ -743,6 +760,7 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       Signature,
       Readonly<{ asset: Asset; actual: bigint; certificate: Uint8Array }>
     >();
+    let firstSettlementSlot: bigint | undefined;
     const prepareRing = vi.spyOn(client, "proveRing");
     const prepareRingSpp = vi.spyOn(client, "proveRingTransact");
     const prepareReservation = vi.spyOn(client, "proveTransact");
@@ -785,21 +803,41 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       prepareRing.mockClear();
       prepareRingSpp.mockClear();
       prepareReservation.mockClear();
+      const actual = tokenAccounts === undefined ? solAmount : 2_000n;
+      const keepLamports = tokenAccounts === undefined ? 1_000_000n : 0n;
+      const minimum =
+        tokenAccounts === undefined || asset.mint === classic ? actual : FIXTURE_MINIMUM;
       const prepareStart = performance.now();
-      const descriptor = await prepareActualOutputDescriptor({
-        client,
-        ringProgramId,
-        feePayer: payer.address,
-        depositor: authority,
-        recipient: await measuredRecipient(owner, ringProgramId),
-        asset: asset.mint,
-        ...(tokenAccounts === undefined
-          ? {}
-          : {
-              splTokenAccount: tokenAccounts.execution,
-              splTokenProgram: tokenAccounts.tokenProgram,
-            }),
-      });
+      const recipient = await measuredRecipient(owner, ringProgramId);
+      const prepare = () =>
+        prepareActualOutputDescriptor({
+          client,
+          ringProgramId,
+          feePayer: payer.address,
+          depositor: authority,
+          recipient,
+          asset: asset.mint,
+          minimumOutput: minimum,
+          keepLamports,
+          expiryUnixTs: 0xffff_ffff,
+          ...(tokenAccounts === undefined
+            ? {}
+            : {
+                splTokenAccount: tokenAccounts.execution,
+                splTokenProgram: tokenAccounts.tokenProgram,
+              }),
+        });
+      if (asset.mint === fee) {
+        await expect(prepare()).rejects.toMatchObject({
+          code: "RING_MEASURED_TRANSFER_FEE_UNSUPPORTED",
+        });
+        expect(prepareRing).not.toHaveBeenCalled();
+        expect(prepareRingSpp).not.toHaveBeenCalled();
+        expect(prepareReservation).not.toHaveBeenCalled();
+        metric("positive transfer fee refused before proof", { asset: asset.name });
+        continue;
+      }
+      const descriptor = await prepare();
       const preparationMs = Math.round(performance.now() - prepareStart);
       expect(prepareRing).toHaveBeenCalledTimes(1);
       expect(prepareRingSpp).not.toHaveBeenCalled();
@@ -813,12 +851,7 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       const { feePerTree: reservationFee } = decodeTreeFees(
         Buffer.from(addressTree.data[0], "base64"),
       ).fees;
-      const isFee = asset.mint === fee;
-      const actual = tokenAccounts === undefined ? solAmount : 2_000n;
-      const keepLamports = tokenAccounts === undefined ? 1_000_000n : 0n;
       const funded = actual + keepLamports;
-      const minimum =
-        tokenAccounts === undefined || asset.mint === classic ? actual : FIXTURE_MINIMUM;
       const funding =
         tokenAccounts === undefined
           ? getTransferSolInstruction({
@@ -843,8 +876,10 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
           authority: signer,
           reservationPayer: payer.address,
           minimumOutput,
+          keepLamports,
+          expiryUnixTs: descriptor.expiryUnixTs,
           ...(tokenAccounts === undefined
-            ? { keepLamports }
+            ? {}
             : {
                 sourceTokenAccount: tokenAccounts.execution,
                 tokenProgram: tokenAccounts.tokenProgram,
@@ -876,11 +911,12 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
         signer: TransactionPartialSigner,
         expected?: unknown,
         beforeSettlement: readonly Instruction[] = [],
+        fundingInstruction: Instruction = funding,
       ) => {
         const rejected = await land(
           client,
           payer,
-          [funding, ...beforeSettlement, instruction],
+          [fundingInstruction, ...beforeSettlement, instruction],
           [signer],
         );
         expect(rejected.meta.err).not.toBeNull();
@@ -891,16 +927,34 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       };
 
       if (tokenAccounts === undefined) {
+        await expect(settlement(actual + 1n)).rejects.toMatchObject({
+          code: "RING_BUILD_DEPOSIT",
+        });
+        const underfunded = getTransferSolInstruction({
+          source: payer,
+          destination: authority.address,
+          amount: minimum - 1n + keepLamports,
+        });
         await rejection(
           "below minimum",
-          await settlement(actual + 1n),
+          await settlement(minimum),
           authority,
           RING_SETTLEMENT_ERROR,
+          [],
+          underfunded,
         );
-        const badTree = await settlement(minimum, {
-          ...descriptor,
-          outputTree: (await generateKeyPairSigner()).address,
-        });
+        const wrongTree = (await generateKeyPairSigner()).address;
+        await expect(
+          settlement(minimum, { ...descriptor, outputTree: wrongTree }),
+        ).rejects.toMatchObject({ code: "RING_BUILD_DEPOSIT" });
+        const correctTreeInstruction = await settlement(minimum);
+        const badTree: Instruction = {
+          ...correctTreeInstruction,
+          accounts:
+            correctTreeInstruction.accounts?.map((meta) =>
+              meta.address === descriptor.outputTree ? { ...meta, address: wrongTree } : meta,
+            ) ?? [],
+        };
         await rejection("wrong tree", badTree, authority, RING_SETTLEMENT_ERROR);
 
         const invalid = descriptor.certificate.slice();
@@ -971,18 +1025,6 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
       const instruction = await settlement(minimum);
       const payerBefore = await client.getBalance(payer.address);
       const result = await land(client, payer, [funding, instruction], [authority]);
-      if (isFee) {
-        expect(result.meta.err).toEqual(SPP_SETTLEMENT_ERROR);
-        expect(
-          result.meta.logMessages?.some((line) =>
-            line.startsWith(`Program ${SHIELDED_POOL_PROGRAM_ID} failed:`),
-          ),
-        ).toBe(true);
-        expect(await state()).toEqual(initial);
-        expect(payerBefore - (await client.getBalance(payer.address))).toBe(result.meta.fee);
-        metric("upstream transfer fee rejection", { signature: result.signature, error: 7010 });
-        continue;
-      }
       expect(result.meta.err).toBeNull();
       const after = await state();
       expect(after.vault - initial.vault).toBe(actual);
@@ -997,16 +1039,12 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
         result.meta.fee + reservationFee + (tokenAccounts === undefined ? funded : 0n),
       );
       expect(result.meta.computeUnitsConsumed).toBeLessThan(BigInt(CU_LIMIT));
-      const replay = await land(
-        client,
-        payer,
-        [funding, await settlement(minimum - 1n)],
-        [authority],
-      );
+      const replay = await land(client, payer, [funding, instruction], [authority]);
       expect(replay.signature).not.toBe(result.signature);
       expect(replay.meta.err).toEqual(SPP_RESERVATION_EXISTS);
       expect(await state()).toEqual(after);
       successes.set(result.signature, { asset, actual, certificate: descriptor.certificate });
+      firstSettlementSlot ??= result.slot;
       actuals.set(asset.mint, actual);
       metric("settlement", {
         asset: asset.name,
@@ -1099,8 +1137,14 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
     try {
       const policy = await fetchRingPolicy(client, ringProgramId);
       expect(auditor.publicKey().equals(policy.auditorPublicKey)).toBe(true);
+      if (firstSettlementSlot === undefined) throw new Error("no measured settlements");
       const rows = await client.getShieldedTransactionsByTags(
-        { tags: [], ringProgramId, limit: 32 },
+        {
+          tags: [],
+          ringProgramId,
+          limit: 32,
+          filters: { slot: { gt: firstSettlementSlot - 1n } },
+        },
         {
           ...client.indexerConfig,
           requireSlot: await client.getSlot(),
@@ -1348,3 +1392,40 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring 
     }
   }, 1_200_000);
 });
+
+describe.skipIf(process.env.RING_MEASURED_V5_TS_CONTEXT === undefined)(
+  "historical format-5 measured recovery",
+  () => {
+    it("recovers a finalized format-5 note from independent providers", async () => {
+      const fixture = await readJson<Fixture & { settlementSignature: string }>(
+        requiredEnv("RING_MEASURED_V5_TS_CONTEXT"),
+      );
+      const client = await measuredClient(fixture, {
+        rpcUrl: fixture.rpcUrl,
+        indexerUrl: fixture.indexerUrl,
+        proverUrl: fixture.proverUrl,
+      });
+      const signature = fixture.settlementSignature as Signature;
+      const transaction = await finalized(client, signature);
+      expect(transaction.meta.err).toBeNull();
+      const holder = await fixtureActor(client, fixture.rustOwnerFile);
+      const recovered = await checkMeasuredHistory(client, holder, address(fixture.ringProgram), [
+        {
+          asset: { name: "SOL", mint: SOL_MINT },
+          amount: 2_000_000n,
+          zeroKey: false,
+          signature,
+          slot: transaction.slot,
+        },
+      ]);
+      const note = recovered[0];
+      if (note === undefined) throw new Error("historical note was not recovered");
+      metric("historical format-5 TypeScript recovery", {
+        signature,
+        slot: String(transaction.slot),
+        amount: "2000000",
+        commitment: Buffer.from(note.commitment).toString("hex"),
+      });
+    });
+  },
+);

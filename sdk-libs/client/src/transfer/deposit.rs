@@ -142,6 +142,7 @@ struct DepositTerms {
     outputs: Vec<NoteTerms>,
     legs: Vec<DepositLeg>,
     tags: Option<TransferTags>,
+    measured_expiry_unix_ts: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -376,6 +377,7 @@ impl<'a> RingDepositBatch<'a> {
             outputs: notes,
             legs: deposit_legs,
             tags: self.tags.cloned(),
+            measured_expiry_unix_ts: None,
         };
         let prepared = PreparedRingDeposit::draw(terms)?;
         prepared.check_public_signers(
@@ -463,19 +465,23 @@ impl PreparedRingDeposit {
                 amount: 1,
             }],
             tags: None,
+            measured_expiry_unix_ts: Some(params.expiry_unix_ts),
         })
     }
 
     pub(crate) async fn prove_measured_certificate<R: AsyncRpc, I: RingIndexerBackend>(
         &self,
         client: &RingClient<R, I>,
+        intent_hash: [u8; 32],
     ) -> Result<MeasuredCertificate, RingError> {
         let (DepositTransfer::Anonymous(transfer), [note]) =
             (self.transfer()?, self.terms.outputs.as_slice())
         else {
             return Err(RingError::AnonymousDepositUntagged);
         };
-        transfer.prove_measured_certificate(client, note.mint).await
+        transfer
+            .prove_measured_certificate(client, note.mint, intent_hash)
+            .await
     }
 
     /// The same deposit under a new sender and dummy input, nothing here reads a chain value.
@@ -656,6 +662,10 @@ impl PreparedRingDeposit {
         if let Some(tags) = &terms.tags {
             transfer = transfer.with_tags(tags.clone());
         }
+        let transfer = match terms.measured_expiry_unix_ts {
+            Some(expiry) => transfer.with_measured_expiry(expiry),
+            None => transfer,
+        };
         Ok(DepositTransfer::Anonymous(transfer))
     }
 }
