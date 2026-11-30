@@ -1,3 +1,5 @@
+import type { SolanaRpc } from "@heliuslabs/spr/internal";
+import type { VerifyFinalizedTransfer } from "../../protocol/transaction/origin.js";
 import type { IndexerReader, IndexerRpcConfig } from "@heliuslabs/spr/client";
 import type { Address, Bytes32 } from "@heliuslabs/spr/interface";
 import type { X25519PublicKey, ShieldedAddress, ShieldedPublicKey } from "@heliuslabs/spr/keypair";
@@ -127,7 +129,8 @@ export type AnonymousSyncClient = Pick<
   | "getShieldedTransactionsByTags"
   | "getEncryptedUtxosByTags"
   | "getShieldedTransactionsByNullifiers"
->;
+> &
+  Readonly<{ solanaRpc?: SolanaRpc; verifyFinalizedTransfer?: VerifyFinalizedTransfer }>;
 
 export type SyncKeys = ShieldedKeys & RingKeys;
 

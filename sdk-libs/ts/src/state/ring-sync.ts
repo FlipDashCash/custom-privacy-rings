@@ -12,6 +12,7 @@ import {
   isCanonicalField,
   type CheckpointStream,
   type SyncCheckpointAdvances,
+  type SolanaRpc,
 } from "@heliuslabs/spr/internal";
 import { bootstrapSlotTag } from "../crypto/derivation/ring-stream.js";
 import type { Address, Bytes32, RequestContext } from "@heliuslabs/spr/interface";
@@ -34,7 +35,7 @@ import {
 } from "../protocol/transaction/origin.js";
 import { ringBodyOutput } from "../protocol/transaction/output.js";
 import { openReply, type ReplyClaim } from "../protocol/codec/anonymous-delivery.js";
-import { openRecipientBody } from "../crypto/derivation/blinding.js";
+import { openRecipientBody, type OpenedRingNote } from "../crypto/derivation/blinding.js";
 import { spendingTransactions } from "../operations/workflow/recover.js";
 import { outputTreeId } from "../protocol/membership/trees.js";
 import {
@@ -52,21 +53,31 @@ import type { AnonymousWallet, FoundTag, SyncCommit } from "./anonymous-wallet.j
 import type { ViewingHistory, ViewingKeyEntry } from "./viewing-history.js";
 import { RingError } from "../protocol/error.js";
 import { defined } from "../protocol/defined.js";
+import { actualOutputCandidate, openFinalizedActualOutput } from "./actual-output-recovery.js";
 
 export type RingNoteCodecInput = Readonly<{
   ringProgramId: Address;
   keys: RingKeys;
   assets: AssetRegistry;
+  solanaRpc?: SolanaRpc;
 }>;
 
 /** Rust `RingNoteCodec`, each ring body tried under every held key. */
 export function ringNoteCodec(input: RingNoteCodecInput): RingCodec {
-  return claimingCodec(input, { claims: [], openedUnder: new WeakMap() });
+  return claimingCodec(input, {
+    claims: [],
+    openedUnder: new WeakMap(),
+    verify:
+      input.solanaRpc === undefined
+        ? undefined
+        : RpcTransactionOrigin.finalizedTransfers(input.solanaRpc),
+  });
 }
 
 /** What each slot a held key rebuilt leaves, core has not checked its note yet. */
 type SlotReads = Readonly<{
   claims: SenderClaim[];
+  verify: VerifyFinalizedTransfer | undefined;
   openedUnder: WeakMap<OutputSlot, X25519PublicKey>;
 }>;
 
@@ -74,6 +85,21 @@ function claimingCodec(input: RingNoteCodecInput, reads: SlotReads): RingCodec {
   return {
     ringProgramId: input.ringProgramId,
     open: async (event, context) => {
+      const candidate = actualOutputCandidate(event);
+      if (candidate !== undefined) {
+        const opened = await openFinalizedActualOutput(
+          candidate,
+          {
+            ...input,
+            viewingPublicKeys: input.keys.viewingPublicKeys(),
+            verify: reads.verify,
+          },
+          context,
+        );
+        if (opened === undefined) return [];
+        reads.openedUnder.set(candidate.slot, opened.viewingPublicKey);
+        return [ringOpening(0, opened.note)];
+      }
       const sites = [...sitesOf(event)].filter((site) => ringBodyOutput(site.slot.payload));
       const [first] = sites;
       const firstNullifier = event.nullifiers[0];
@@ -107,22 +133,26 @@ function claimingCodec(input: RingNoteCodecInput, reads: SlotReads): RingCodec {
       for (const [{ site, request }, secret] of answered(requests, secrets)) {
         const opened = openedSlot(input, site, secret);
         if (opened === undefined) continue;
-        const { utxo, nullifierPublicKey, dataHash, ringDataHash } = opened.note;
         reads.openedUnder.set(site.slot, request.viewingPublicKey);
         if (opened.claim !== undefined)
           reads.claims.push({ utxoHash: site.slot.outputContext.hash, claim: opened.claim });
-        openings.push({
-          slotIndex: site.slotIndex,
-          nullifierPublicKey,
-          mint: utxo.asset,
-          amount: utxo.amount,
-          blinding: utxo.blinding,
-          data: utxo.data,
-          ...defined({ dataHash, ringDataHash }),
-        });
+        openings.push(ringOpening(site.slotIndex, opened.note));
       }
       return openings;
     },
+  };
+}
+
+function ringOpening(slotIndex: number, note: OpenedRingNote): RingOpening {
+  const { utxo, nullifierPublicKey, dataHash, ringDataHash } = note;
+  return {
+    slotIndex,
+    nullifierPublicKey,
+    mint: utxo.asset,
+    amount: utxo.amount,
+    blinding: utxo.blinding,
+    data: utxo.data,
+    ...defined({ dataHash, ringDataHash }),
   };
 }
 
@@ -573,11 +603,14 @@ class RingReads {
         const ring = row.ringProgramId;
         if (ring === undefined || !row.outputSlots.some((slot) => this.#openedUnder.has(slot)))
           continue;
-        if (this.#verifyTransfer === undefined)
-          throw new RingError("RING_ORIGIN_UNAVAILABLE", {
-            details: { transactionId: row.txSignature },
-          });
-        await this.#verifyTransfer(row, ring, this.#context);
+        // A measured opening is already checked by the codec before reaching core.
+        if (!row.proofless) {
+          if (this.#verifyTransfer === undefined)
+            throw new RingError("RING_ORIGIN_UNAVAILABLE", {
+              details: { transactionId: row.txSignature },
+            });
+          await this.#verifyTransfer(row, ring, this.#context);
+        }
         listing.observe(row, this.#openedUnder);
       }
       for (const found of listing.takeMatches()) {
@@ -640,7 +673,11 @@ class RingReads {
             transactions: events.filter((row) => row.ringProgramId === ringProgramId),
             ring: claimingCodec(
               { ringProgramId, keys, assets: this.#staging.registry },
-              { claims: this.claims, openedUnder: this.#openedUnder },
+              {
+                claims: this.claims,
+                openedUnder: this.#openedUnder,
+                verify: this.#verifyTransfer,
+              },
             ),
           },
           this.#context,

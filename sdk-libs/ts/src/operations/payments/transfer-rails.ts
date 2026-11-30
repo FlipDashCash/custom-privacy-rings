@@ -54,11 +54,13 @@ import { saltsByOwner } from "../../proof/policy-proof.js";
 import { type RingListSalt } from "../../protocol/membership/policy.js";
 import { anonymousPartyIdentities } from "../../protocol/membership/parties.js";
 import {
+  measuredDepositCertificate,
   type ProvenRingTransfer,
   type RingProvingClient,
   type RingTransactionFrame,
   type TransactDeposit,
 } from "../workflow/pipeline.js";
+import type { MeasuredCertificateTerms } from "../../protocol/transaction/measured-intent.js";
 import { ProgramPlan, type ProgramCommitment } from "../workflow/program-commitment.js";
 import type { SealRow } from "../workflow/transfer-plan.js";
 import { declarePayment } from "./output-rail.js";
@@ -97,6 +99,7 @@ export interface ReadCache {
 /** @internal */
 export interface RingTransferApproval {
   readonly transaction: RingTransactionFrame;
+  readonly [measuredDepositCertificate]?: MeasuredCertificateTerms;
   /** Runs once the transfer fits its transaction, before any proof. */
   approve(
     transfer: Readonly<{

@@ -242,7 +242,12 @@ export async function readableRing(
 }
 
 /** A ring note spends only under an applied tracking row. */
-export async function enroll(input: Readonly<{ ring: ReadableRing; owner: Actor }>): Promise<void> {
+export async function enroll(
+  input: Readonly<{
+    ring: Pick<ReadableRing, "client" | "ringProgramId" | "ringRpc">;
+    owner: Actor;
+  }>,
+): Promise<void> {
   const { ring, owner } = input;
   const { client, ringProgramId, ringRpc } = ring;
   const { tracking: trackingRegistry } = await fetchRingPolicy(client, ringProgramId);
@@ -331,11 +336,22 @@ export async function waitForAudited(
 ) {
   return poll(
     async () => {
-      const view = await ringRpc.getDecryptedTransactions({
-        target,
-        signer: messageSignerReader(signer),
-      });
-      return view.items.find((entry) => entry.signature === signature);
+      let cursor: Uint8Array | undefined;
+      for (let page = 0; page < 100; page++) {
+        const view = await ringRpc.getDecryptedTransactions({
+          target,
+          signer: messageSignerReader(signer),
+          limit: 100n,
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        const match = view.items.find((entry) => entry.signature === signature);
+        if (match !== undefined) return match;
+        if (view.cursor === undefined) return undefined;
+        if (cursor !== undefined && Buffer.from(cursor).equals(Buffer.from(view.cursor)))
+          throw new Error("ring view repeated its pagination cursor");
+        cursor = view.cursor;
+      }
+      throw new Error("ring view exceeded 100 pages");
     },
     {
       timeoutMs: 60_000,

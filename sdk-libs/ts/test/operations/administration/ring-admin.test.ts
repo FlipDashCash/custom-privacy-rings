@@ -142,6 +142,7 @@ describe("initialize and policy update", () => {
   it.each<readonly [RingKind, number]>([
     ["auditOnly", 0],
     ["anonymous", 2],
+    ["anonymousMeasured", 4],
   ])("binds records under an empty rule table on the %s kind", async (kind, byte) => {
     const auditor = X25519Keypair.generate().publicKey();
     const instruction = await initializeRingInstruction({
@@ -181,6 +182,7 @@ describe("ring setup", () => {
     ["policy", 1],
     ["anonymous", 2],
     ["anonymousPolicy", 3],
+    ["anonymousMeasured", 4],
   ])("initializes under the upgrade authority with the %s kind byte", async (kind, byte) => {
     const auditor = X25519Keypair.generate().publicKey();
     const instruction = await initializeRingInstruction({
@@ -260,6 +262,21 @@ describe("ring account", () => {
     });
   });
 
+  it.each([
+    [0, "confidential", undefined],
+    [2, "anonymous", undefined],
+    [3, "anonymous", true],
+  ] as const)(
+    "decodes policy mode byte %i without changing the anonymous rail",
+    (byte, mode, measuredDepositEnabled) => {
+      const data = account();
+      data[MODE_OFFSET] = byte;
+      const policy = decodeRingPolicy(data);
+      expect(policy.mode).toBe(mode);
+      expect(policy.measuredDepositEnabled).toBe(measuredDepositEnabled);
+    },
+  );
+
   it("refuses a short layout, a foreign discriminator and an unknown mode like Rust `InvalidRingMode`", () => {
     const data = account();
     expect(() => decodeRingPolicy(data.subarray(0, CREATED_SLOT_OFFSET))).toThrow(
@@ -275,7 +292,7 @@ describe("ring account", () => {
         expect.objectContaining({ code: "RING_POLICY_INVALID" }),
       );
     }
-    for (const mode of [1, 3]) {
+    for (const mode of [1, 4, 255]) {
       data[MODE_OFFSET] = mode;
       expect(() => decodeRingPolicy(data)).toThrow(
         expect.objectContaining({

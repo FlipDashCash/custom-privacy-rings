@@ -25,6 +25,7 @@ pub struct PublicOwners<'a> {
     /// In declared order, the order of their ring outputs.
     pub(super) payments: Vec<AnonymousPayment>,
     tags: Option<TransferTags>,
+    measured_expiry_unix_ts: Option<u32>,
 }
 
 pub type PublicOwnerTransfer<'a> = RingTransfer<PublicOwners<'a>>;
@@ -54,6 +55,7 @@ impl<'a> RingTransfer<Owner<'a>> {
                 zero_key_change: false,
                 payments: Vec::new(),
                 tags: None,
+                measured_expiry_unix_ts: None,
             },
             list_salts: self.list_salts,
             ring_salt: self.ring_salt,
@@ -84,6 +86,12 @@ impl RingTransfer<PublicOwners<'_>> {
     #[must_use = "use the updated transfer"]
     pub fn with_tags(mut self, tags: TransferTags) -> Self {
         self.rail.tags = Some(tags);
+        self
+    }
+
+    /// Internal certificate-only expiry. Applied before the external data is sealed.
+    pub(crate) fn with_measured_expiry(mut self, expiry_unix_ts: u32) -> Self {
+        self.rail.measured_expiry_unix_ts = Some(expiry_unix_ts);
         self
     }
 
@@ -184,7 +192,7 @@ impl PublicOwners<'_> {
             Some(shape) => shape,
             None => canonical_shape(&transaction, sender)?,
         };
-        OutputSeal {
+        let mut sealed = OutputSeal {
             keys: self.owner.sender,
             sender,
             auditor: config.auditor_pubkey,
@@ -192,7 +200,11 @@ impl PublicOwners<'_> {
             shape,
             program_salt,
         }
-        .seal(transaction)
+        .seal(transaction)?;
+        if let Some(expiry) = self.measured_expiry_unix_ts {
+            sealed.proof_inputs.external_data.expiry_unix_ts = u64::from(expiry);
+        }
+        Ok(sealed)
     }
 }
 
@@ -209,5 +221,105 @@ pub(super) fn check_zero_key_inputs(
     }) {
         Some(index) => Err(RingError::ZeroKeyInputUnnamed { index }),
         None => Ok(()),
+    }
+}
+
+// Internal certificate-only entry point. Ordinary transfers always use `prove`,
+// which generates and verifies both proofs; no public proof-skipping flag exists.
+impl RingTransfer<PublicOwners<'_>> {
+    pub(crate) async fn prove_measured_certificate<
+        P: spr_client::AsyncRpc,
+        I: crate::RingIndexerBackend,
+    >(
+        &self,
+        client: &crate::RingClient<P, I>,
+        asset: spr_transaction::Mint,
+        intent_hash: [u8; 32],
+    ) -> Result<crate::actual_output::MeasuredCertificate, RingError> {
+        use crate::FrameEncode;
+        use bytemuck::Zeroable;
+        use custom_ring_interface::{
+            storage::Revision, InstructionTag, NamedRoots, PlainGroth16Proof, RailAuthorization,
+            RootRead,
+        };
+        use spr_transaction::{utxo::owner_utxo_hash, SOL_MINT};
+
+        let mut assembled =
+            crate::projection::retry_projection_lag(|| self.assemble(client)).await?;
+        let frame = &assembled.frame;
+        let parts = &frame.parts;
+        let read = RootRead::transfer(&assembled.config, false);
+        let invalid =
+            || RingError::from(custom_ring_interface::CustomRingError::InvalidSettlementAccounts);
+        let expected_roots = match read {
+            RootRead::None => NamedRoots::TrackingOnly,
+            RootRead::Own => NamedRoots::Own(Revision::from(0)),
+            RootRead::Policy => return Err(invalid()),
+        };
+        if !assembled.config.measured_deposits_enabled()
+            || assembled.config.has_policy()
+            || assembled.config.co_signers.covered().is_some()
+            || frame
+                .proof_inputs
+                .input_utxos
+                .iter()
+                .any(|input| !input.is_dummy())
+            || !parts.no_spend
+            || parts.authorization != RailAuthorization::AnonymousPublic
+            || parts.has_data
+            || parts.ring_data
+            || parts.entry
+            || parts.vouched
+            || !parts.approval.is_empty()
+            || parts.named_roots != expected_roots
+            || !frame.accounts.owner_signers.is_empty()
+            || !frame.accounts.co_signers.is_empty()
+        {
+            return Err(invalid());
+        }
+        let published: Vec<_> = frame
+            .proof_inputs
+            .output_utxos
+            .iter()
+            .filter(|output| !output.is_compact())
+            .collect();
+        let [change, output] = published.as_slice() else {
+            return Err(invalid());
+        };
+        if change.is_dummy()
+            || output.is_dummy()
+            || change.asset.asset != SOL_MINT
+            || change.amount != 0
+            || output.asset != asset
+            || output.amount != 1
+            || change.ring_program_id != Some(self.ring.program_id())
+            || output.ring_program_id != Some(self.ring.program_id())
+        {
+            return Err(invalid());
+        }
+        let output_owner_utxo_hash = owner_utxo_hash(&output.owner_hash()?, &output.blinding)?;
+        let zero_change_owner_utxo_hash = owner_utxo_hash(&change.owner_hash()?, &change.blinding)?;
+        // Exporting a private transaction blinding is safe only after the
+        // dummy-only check above: this descriptor has no funded input to reveal.
+        let private_tx_blinding = frame.proof_inputs.private_tx_blinding()?;
+        let output_tree = frame.accounts.output_tree;
+        assembled.bind_measured_intent(intent_hash, private_tx_blinding)?;
+        let registries = assembled.config.root_registries(read).collect();
+        let proof = {
+            let request = assembled.request()?;
+            request.prove(client).await?
+        };
+        assembled.frame.parts.proof = proof;
+        assembled.frame.parts.spp_proof = PlainGroth16Proof::zeroed();
+        let mut certificate = vec![InstructionTag::Transfer as u8];
+        certificate.extend(assembled.frame.parts.data()?.encode()?);
+        Ok(crate::actual_output::MeasuredCertificate {
+            output_tree,
+            registries,
+            owner_utxo_hash: output_owner_utxo_hash,
+            private_tx_blinding,
+            zero_change_owner_utxo_hash,
+            certificate,
+        })
     }
 }

@@ -31,6 +31,7 @@ use zolana_ring_keys::{bootstrap_slot_tag, RingAddress};
 use zolana_ring_policy::Member;
 
 use crate::{
+    actual_output::{ActualOutputDescriptorParams, MeasuredCertificate},
     client::{RingClient, RingIndexerBackend},
     co_signer::CoSignerChoice,
     pipeline::{
@@ -141,6 +142,7 @@ struct DepositTerms {
     outputs: Vec<NoteTerms>,
     legs: Vec<DepositLeg>,
     tags: Option<TransferTags>,
+    measured_expiry_unix_ts: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -375,6 +377,7 @@ impl<'a> RingDepositBatch<'a> {
             outputs: notes,
             legs: deposit_legs,
             tags: self.tags.cloned(),
+            measured_expiry_unix_ts: None,
         };
         let prepared = PreparedRingDeposit::draw(terms)?;
         prepared.check_public_signers(
@@ -431,6 +434,56 @@ impl DepositRecipient<'_> {
 }
 
 impl PreparedRingDeposit {
+    pub(crate) async fn draw_measured(
+        params: &ActualOutputDescriptorParams<'_>,
+        tree_id: u16,
+        rpc: &(impl AsyncRpc + ?Sized),
+    ) -> Result<Self, RingError> {
+        let recipient = DepositRecipient::AnonymousPayment {
+            to: params.recipient,
+            request_tag: Some(params.request_tag),
+        };
+        let (address, list_salt) = recipient.address(params.ring, true)?;
+        let mint = mint_of(rpc, params.asset).await?;
+        Self::draw(DepositTerms {
+            ring: params.ring,
+            mode: RingMode::Anonymous,
+            tree_id,
+            fee_payer: params.reservation_payer,
+            depositor: params.authority,
+            cosigner: None,
+            outputs: vec![NoteTerms {
+                recipient: address,
+                mint,
+                amount: 1,
+                list_salt,
+                request_tag: recipient.request_tag(),
+            }],
+            legs: vec![DepositLeg {
+                asset: params.asset,
+                mint,
+                amount: 1,
+            }],
+            tags: None,
+            measured_expiry_unix_ts: Some(params.expiry_unix_ts),
+        })
+    }
+
+    pub(crate) async fn prove_measured_certificate<R: AsyncRpc, I: RingIndexerBackend>(
+        &self,
+        client: &RingClient<R, I>,
+        intent_hash: [u8; 32],
+    ) -> Result<MeasuredCertificate, RingError> {
+        let (DepositTransfer::Anonymous(transfer), [note]) =
+            (self.transfer()?, self.terms.outputs.as_slice())
+        else {
+            return Err(RingError::AnonymousDepositUntagged);
+        };
+        transfer
+            .prove_measured_certificate(client, note.mint, intent_hash)
+            .await
+    }
+
     /// The same deposit under a new sender and dummy input, nothing here reads a chain value.
     pub fn fresh_attempt(&self) -> Result<Self, RingError> {
         Ok(Self {
@@ -609,6 +662,10 @@ impl PreparedRingDeposit {
         if let Some(tags) = &terms.tags {
             transfer = transfer.with_tags(tags.clone());
         }
+        let transfer = match terms.measured_expiry_unix_ts {
+            Some(expiry) => transfer.with_measured_expiry(expiry),
+            None => transfer,
+        };
         Ok(DepositTransfer::Anonymous(transfer))
     }
 }

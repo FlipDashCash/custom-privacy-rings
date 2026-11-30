@@ -8,10 +8,12 @@ use std::{
 use anyhow::{Context as _, Result};
 use custom_ring_interface::RingMode;
 use solana_address::Address;
+use spr_client::AsyncSolanaRpc;
 use spr_interface::ZERO_NULLIFIER_PUBKEY;
 use spr_keypair::{NullifierKey, X25519Keypair};
 use zolana_ring_client::{
-    AuditedTransaction, AuditedUtxo, OutputOpening, RegisteredKeys, RingScan,
+    history::HistoryCursor, AuditedTransaction, AuditedUtxo, CustomRingConfig, FinalizedRpcOrigin,
+    OutputOpening, RegisteredKeys, RingScan, ScanPage,
 };
 
 use crate::{
@@ -33,20 +35,15 @@ pub fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
     let config = ctx.ring_config()?;
     let auditor = ring_auditor_key(ctx)?;
     let tracking = ctx.block(ctx.ring.require_policy(ctx.chain()))?.tracking;
-    let mut scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
-        .with_mode(config.mode)
-        .with_tracking_registry(tracking);
-    if let Some(cursor) = &args.cursor {
-        scan = scan.with_cursor(
-            cursor
-                .parse()
-                .context("the cursor is not a history cursor")?,
-        );
-    }
-    let chain = ctx.chain();
-    let page = ctx.block(scan.audit(&auditor, chain.indexer(), chain.rpc()))?;
+    let cursor = args
+        .cursor
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .context("the cursor is not a history cursor")?;
+    let page = audit_page(ctx, &auditor, &config, tracking, cursor)?;
     let senders = match config.mode {
-        RingMode::Anonymous => HiddenSenders::read(ctx, &auditor, config.mode, &tracking)?,
+        RingMode::Anonymous => HiddenSenders::read(ctx, &auditor, &config, &tracking)?,
         RingMode::Confidential => HiddenSenders::default(),
     };
     for transaction in &page.transactions {
@@ -57,6 +54,34 @@ pub fn run(ctx: &Context, args: AuditArgs) -> Result<()> {
         line("next cursor", cursor);
     }
     Ok(())
+}
+
+fn audit_page(
+    ctx: &Context,
+    auditor: &X25519Keypair,
+    config: &CustomRingConfig,
+    tracking: Address,
+    cursor: Option<HistoryCursor>,
+) -> Result<ScanPage<AuditedTransaction>> {
+    let mut scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
+        .with_mode(config.mode)
+        .with_tracking_registry(tracking);
+    if let Some(cursor) = cursor {
+        scan = scan.with_cursor(cursor);
+    }
+    let chain = ctx.chain();
+    if config.account().measured_deposits_enabled() {
+        let rpc = AsyncSolanaRpc::new(ctx.config.urls().rpc.clone());
+        let origin = FinalizedRpcOrigin::new(rpc.client());
+        Ok(ctx.block(scan.with_measured_deposits().audit_finalized(
+            auditor,
+            chain.indexer(),
+            chain.rpc(),
+            &origin,
+        ))?)
+    } else {
+        Ok(ctx.block(scan.audit(auditor, chain.indexer(), chain.rpc()))?)
+    }
 }
 
 /// The owner of the note each nullifier spends, over the ring's whole history.
@@ -71,14 +96,14 @@ impl HiddenSenders {
     fn read(
         ctx: &Context,
         auditor: &X25519Keypair,
-        mode: RingMode,
+        config: &CustomRingConfig,
         tracking: &Address,
     ) -> Result<Self> {
         // A zero key note spends under the public zero secret, every other under the enrolled key.
         let zero = NullifierKey::from_secret([0; 31]);
         let mut keys = HashMap::new();
         let mut spent = HashMap::new();
-        for (hash, utxo) in created_notes(ctx, auditor, mode, tracking)? {
+        for (hash, utxo) in created_notes(ctx, auditor, config, tracking)? {
             let owner = Address::new_from_array(utxo.owner_key);
             let key = match keys.entry(owner) {
                 Entry::Occupied(held) => held.into_mut(),
@@ -113,20 +138,13 @@ impl HiddenSenders {
 fn created_notes(
     ctx: &Context,
     auditor: &X25519Keypair,
-    mode: RingMode,
+    config: &CustomRingConfig,
     tracking: &Address,
 ) -> Result<Vec<([u8; 32], AuditedUtxo)>> {
-    let chain = ctx.chain();
     let mut notes = Vec::new();
     let mut cursor = None;
     loop {
-        let mut scan = RingScan::new(ctx.ring.program_id(), auditor.pubkey())
-            .with_mode(mode)
-            .with_tracking_registry(*tracking);
-        if let Some(cursor) = cursor.take() {
-            scan = scan.with_cursor(cursor);
-        }
-        let page = ctx.block(scan.audit(auditor, chain.indexer(), chain.rpc()))?;
+        let page = audit_page(ctx, auditor, config, *tracking, cursor)?;
         notes.extend(page.transactions.iter().flat_map(|transaction| {
             transaction
                 .outputs

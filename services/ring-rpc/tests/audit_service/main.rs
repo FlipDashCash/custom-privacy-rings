@@ -7,6 +7,7 @@ mod backfill;
 mod cosign_relay;
 mod coverage_failures;
 mod frame_repairs;
+mod measured_deposits;
 mod reader_grants;
 mod record_updates;
 #[path = "../common/relay.rs"]
@@ -390,6 +391,7 @@ type Frames = Arc<Mutex<HashMap<Signature, Vec<u8>>>>;
 struct StaticSource {
     transactions: Vec<ShieldedTransaction>,
     origins: HashMap<(Signature, u16), bool>,
+    confirmed_origins: HashMap<(Signature, u16), RingOrigin>,
     frames: Frames,
     owner_signers: HashMap<Signature, Vec<Address>>,
     /// Confirmed deposits and merges do not carry transfer auditor messages.
@@ -690,9 +692,11 @@ impl TransactionSource for StaticSource {
     ) -> impl Future<Output = Result<RingOrigin, AuditError>> + Send {
         let undecodable = self.undecodable.lock().unwrap().contains(&signature);
         let stack_fault = self.stack_faults.contains(&signature);
+        let confirmed = self.confirmed_origins.get(&(signature, event_index));
         let origin = self
             .origins
             .get(&(signature, event_index))
+            .filter(|_| confirmed.is_none())
             .copied()
             .map(|ring_invoked| RingOrigin {
                 event: self
@@ -731,6 +735,7 @@ impl TransactionSource for StaticSource {
                     },
                 ],
             })
+            .or_else(|| confirmed.cloned())
             .ok_or_else(|| AuditError::Unavailable {
                 signature,
                 message: "not found".to_owned(),
@@ -1077,6 +1082,7 @@ impl Fixture {
         let source = StaticSource {
             transactions: Vec::new(),
             origins: HashMap::new(),
+            confirmed_origins: HashMap::new(),
             frames: self.frames.clone(),
             owner_signers: HashMap::new(),
             confirmed_events: HashMap::new(),

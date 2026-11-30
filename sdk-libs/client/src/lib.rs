@@ -10,6 +10,9 @@ extern crate self as zolana_ring_client;
 #[path = "state/ring_accounts.rs"]
 mod account;
 #[cfg(feature = "operations")]
+#[path = "transfer/actual_output.rs"]
+mod actual_output;
+#[cfg(feature = "operations")]
 #[path = "transfer/address_ceiling.rs"]
 mod address_ceiling;
 #[cfg(feature = "operations")]
@@ -63,6 +66,8 @@ mod key_catalog;
 #[cfg(feature = "operations")]
 #[path = "transfer/limits.rs"]
 mod limits;
+#[path = "audit/measured_deposit.rs"]
+mod measured_deposit;
 #[cfg(feature = "operations")]
 #[path = "merge/builder.rs"]
 mod merge;
@@ -175,9 +180,13 @@ pub use crate::key_catalog::{
     proving_key_hashes, FittedSpend, KeyWidths, RingKey, RowAuthorization, TransferAddresses,
     TransferKeyRow, RING_KEYS,
 };
+pub use crate::measured_deposit::open_measured_deposit_for_auditor;
 pub use crate::merge_data::{CustomRingMergeIxData, SealedMergeRecord};
 #[cfg(feature = "solana-rpc")]
-pub use crate::origin::{ConfirmedRingOrigins, FinalizedRpcOrigin, ORIGIN_TRANSACTION_CONFIG};
+pub use crate::origin::{
+    ConfirmedRingOrigins, FinalizedRpcOrigin, FINALIZED_ORIGIN_TRANSACTION_CONFIG,
+    ORIGIN_TRANSACTION_CONFIG,
+};
 pub use crate::owner_signature::{OwnerSignature, SignatureInstruction};
 pub use crate::storage_accounts::{OwnerGrantHost, StorageRegistryAddress, TrackingRegistryHost};
 pub use crate::storage_data::{
@@ -250,6 +259,10 @@ pub use crate::{
     account::{
         CustomRing, CustomRingCoSigner, CustomRingConfig, PinnedPolicy, RingRegistration,
         RingStatus,
+    },
+    actual_output::{
+        build_settle_actual_output_instruction, prepare_actual_output_descriptor,
+        ActualOutputDescriptor, ActualOutputDescriptorParams, ActualOutputSettlementParams,
     },
     address_ceiling::{
         AddressCeiling, AddressCeilingError, CeilingDecision, Fit, FitError, FitSigners,

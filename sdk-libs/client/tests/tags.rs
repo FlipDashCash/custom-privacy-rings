@@ -20,6 +20,7 @@ fn ring_dispatch_tags_do_not_collide_with_forwarded_spp_tags() {
         tag::SET_DELEGATE,
         tag::AUTHORITY_TRANSFER,
         tag::APPROVE_TRANSFER,
+        tag::SETTLE_ACTUAL_OUTPUT,
     ];
     let unique: std::collections::BTreeSet<_> = tags.into_iter().collect();
     assert_eq!(unique.len(), tags.len());
@@ -28,8 +29,13 @@ fn ring_dispatch_tags_do_not_collide_with_forwarded_spp_tags() {
 #[test]
 fn frame_tags_stay_pinned() {
     assert_eq!(
-        (tag::TRANSFER, tag::AUTHORITY_TRANSFER, tag::MERGE),
-        (55, 56, 57)
+        (
+            tag::TRANSFER,
+            tag::AUTHORITY_TRANSFER,
+            tag::MERGE,
+            tag::SETTLE_ACTUAL_OUTPUT,
+        ),
+        (55, 56, 57, 67)
     );
 }
 
@@ -61,4 +67,8 @@ fn every_tag_names_one_instruction_and_its_budget() {
     assert_eq!(compute_unit_limit(InstructionTag::SetPaused), 50_000);
     assert_eq!(compute_unit_limit(InstructionTag::UpdatePolicy), 150_000);
     assert_eq!(compute_unit_limit(InstructionTag::Transfer), 1_400_000);
+    assert_eq!(
+        compute_unit_limit(InstructionTag::SettleActualOutput),
+        1_400_000
+    );
 }

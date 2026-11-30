@@ -93,6 +93,7 @@ zolana-ring-policy = { workspace = true }
 zolana-ring-transaction = { workspace = true }
 zolana-secret-file = { workspace = true, optional = true }
 spr-transaction = { workspace = true, features = ["serde"] }
+spl-token-2022-interface = { workspace = true }
 
 [dev-dependencies]
 custom-ring-interface = { workspace = true, features = ["cpi"] }
@@ -104,7 +105,6 @@ solana-message = { workspace = true }
 solana-system-interface = { workspace = true }
 solana-program-error = { workspace = true }
 solana-signature = { workspace = true, features = ["verify"] }
-spl-token-2022-interface = { workspace = true }
 solana-transaction-status-client-types = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 zolana-ring-client = { path = ".", features = ["operations", "solana-rpc"] }

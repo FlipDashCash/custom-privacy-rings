@@ -99,6 +99,8 @@ pub enum RingError {
     RingDelegateAsMintRequester,
     #[error("asset registry is required")]
     MissingAssetRegistry,
+    #[error("mint {mint} has a positive Token-2022 transfer fee that the stock SPP measured deposit cannot settle")]
+    MeasuredTransferFeeUnsupported { mint: Address },
     #[error("the compiled table differs from the stored rows")]
     TableMismatch,
     #[error("the rule table does not reproduce the pinned policy hash")]

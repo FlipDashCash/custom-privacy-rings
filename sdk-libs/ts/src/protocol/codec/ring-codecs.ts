@@ -103,6 +103,8 @@ export interface StorageRegistry {
 export interface RingPolicy {
   readonly bump: number;
   readonly mode: RingMode;
+  /** Immutable opt-in to the measured deposit domain on an anonymous audit-only Ring. */
+  readonly measuredDepositEnabled?: true;
   /** `RING_COSIGN_*` bits some `CoSigner` record covers, absent without a record. */
   readonly coSignerClasses?: number;
   readonly roles: RingRoles;
@@ -132,7 +134,12 @@ export type RootReader = "transfer" | "delegateTransfer" | "merge";
 /** Rust `GRACE_SLOTS`, the grace a new storage registry gives an outgoing root. */
 export const GRACE_SLOTS = 750n;
 
-const RING_MODES: Readonly<Record<number, RingMode>> = { 0: "confidential", 2: "anonymous" };
+const ANONYMOUS_MEASURED_MODE = 3;
+const RING_MODES: Readonly<Record<number, RingMode>> = {
+  0: "confidential",
+  2: "anonymous",
+  [ANONYMOUS_MEASURED_MODE]: "anonymous",
+};
 export const RING_CO_SIGNER_DISCRIMINATOR = 14;
 export const RING_CO_SIGNER_SIZE = 35;
 /** Rust `CoSignerCounts::CLASSES`. */
@@ -188,6 +195,7 @@ export function decodeRingPolicy(data: Uint8Array): RingPolicy {
   return Object.freeze({
     bump,
     mode,
+    ...(modeByte === ANONYMOUS_MEASURED_MODE ? { measuredDepositEnabled: true as const } : {}),
     ...(classes === 0 ? {} : { coSignerClasses: classes }),
     roles: Object.freeze(roles),
     ...(equalBytes(delegate, ZERO_32) ? {} : { delegate: encodeBase58(delegate) }),

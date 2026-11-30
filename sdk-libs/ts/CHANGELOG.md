@@ -64,6 +64,7 @@ Breaking
 
 Added
 
+- Format-6 measured deposits authenticate the settlement authority, source, asset, tree, payer, minimum, retained SOL reserve and expiration through AddressChain, then settle the measured SOL or supported SPL balance into a recipient payment request. Rust and TypeScript recover the effective amount from finalized history and continue to decode historical format-5 notes. Positive Token-2022 transfer-fee schedules fail before proving because stock SPP requires exact vault credit.
 - `signRegisterEnrollmentRingRequest` signs a ring's registration with the enrollment writer `RingRpc.health` names, `RingRpc.registerEnrollmentRing` sends it under the ring's policy authority so Ring RPC writes the ring's enrollments, and `RingRpcRefusal` names `enrollmentRingsFull` at -32186.
 - `RingRpcRefusal` names `enrollmentInFlight` at -32187, the refusal of a vault enrollment while the ring has a transaction in flight.
 - `RingRpcRefusal` names the rate limit refusals `rateLimitPublicReads` at -32250, `rateLimitSignedReads` at -32251, `rateLimitSignedWrites` at -32252 and `rateLimitSigningKey` at -32253, and `unknownApiKey` at -32254.

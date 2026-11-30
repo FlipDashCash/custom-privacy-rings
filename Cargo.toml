@@ -3,6 +3,7 @@ members = [
     "cli",
     "cli/common",
     "examples/enrollment-vault",
+    "program-tests/fixtures/measured-pda-forwarder",
     "program-libs/interface",
     "program-libs/member-registry",
     "program-libs/policy",

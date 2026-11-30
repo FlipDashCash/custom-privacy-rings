@@ -15,12 +15,12 @@ use spr_transaction::{
 use zolana_ring_keys::{
     bootstrap_slot_tag, ring_body_output, RingKeys, ViewTagRequest, ViewTagStream,
 };
-use zolana_ring_transaction::{open_reply, RingAssets};
+use zolana_ring_transaction::{open_reply, OpenedBody, RingAssets};
 
 use crate::{
-    anonymous::{AnonymousSync, AuditorRecovery, SenderClaim},
+    anonymous::{published_note, AnonymousSync, AuditorRecovery, SenderClaim},
     anonymous_wallet::{AnonymousWallet, PendingClaim, PendingNote, ScanCommit},
-    delivered::RingNoteCodec,
+    delivered::{assign_nullifiers, RingNoteCodec},
     exactly_one_each,
     exposed_notes::{verify_ring_owned, RingOwnedUtxos},
     history::HistoryPosition,
@@ -79,6 +79,8 @@ struct Listing {
 #[derive(Default)]
 struct TagRead {
     rows: Vec<ShieldedTransaction>,
+    measured: Vec<WalletUtxo>,
+    pending_measured: Vec<WalletUtxo>,
     claims: Vec<PendingClaim>,
 }
 
@@ -151,7 +153,17 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             .await?;
         // 2. Every event read so far opens here, later rounds follow only spends.
         let rows = tagged.rows;
-        let opened = self.open_rows(&rows)?;
+        let mut opened = self.open_rows(&rows)?;
+        let mut measured = tagged.measured;
+        let mut pending_measured = tagged.pending_measured;
+        assign_nullifiers(self.keys, &mut measured)?;
+        assign_nullifiers(self.keys, &mut pending_measured)?;
+        opened
+            .notes
+            .owned
+            .unknown_mints
+            .extend(pending_measured.iter().map(|note| note.utxo.asset.asset));
+        opened.pending.extend(pending_measured);
         let mut found = Found {
             notes: opened
                 .notes
@@ -159,6 +171,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
                 .utxos
                 .into_iter()
                 .chain(opened.notes.exposed_if_spent)
+                .chain(measured)
                 .collect(),
             unknown_mints: opened.notes.owned.unknown_mints,
             pending: opened.pending,
@@ -334,6 +347,9 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
         read: &mut TagRead,
     ) -> Result<bool, AnonymousError> {
         let Some(ring) = row.ring_program_id else {
+            // A measured envelope names its ring. Missing projected provenance for it fails closed.
+            crate::measured_deposit::MeasuredDeposit::of(row)
+                .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?;
             return Ok(false);
         };
         let codec = RingNoteCodec {
@@ -341,7 +357,13 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
             keys: self.keys,
             assets: self.assets,
         };
-        let openings = codec.opened(row, &self.keys.viewing_public_keys())?;
+        let keys = self.keys.viewing_public_keys();
+        let measured = codec.opened_measured(row, &keys)?;
+        let (measured, openings) = if measured.is_empty() {
+            (false, codec.opened(row, &keys)?)
+        } else {
+            (true, measured)
+        };
         if openings.is_empty() {
             return Ok(false);
         }
@@ -360,6 +382,19 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> RingConfidentialScan<'a, K> {
                 history.entries_mut()[listed.entry].found(listed.stream, listed.index);
             } else {
                 listing.opened.insert(key);
+            }
+            if measured {
+                let position = opened.slot_index as usize;
+                match opened.body {
+                    OpenedBody::Note(note) => {
+                        read.measured.push(published_note(row, position, note)?)
+                    }
+                    OpenedBody::UnknownMint(note) => {
+                        read.pending_measured
+                            .push(published_note(row, position, note)?);
+                    }
+                }
+                continue;
             }
             let Some(sealed) = reply_of(slot) else {
                 continue;
@@ -565,9 +600,10 @@ fn union_events(
     known: &[ShieldedTransaction],
     tagged: Vec<ShieldedTransaction>,
 ) -> Vec<ShieldedTransaction> {
-    let mut seen: HashSet<_> = known.iter().map(event_identity).collect();
+    // Only the full by-tags query reliably names the measured deposit's global event ordinal.
+    let known = known.iter().filter(|row| !row.proofless);
+    let mut seen: HashSet<_> = known.clone().map(event_identity).collect();
     known
-        .iter()
         .cloned()
         .chain(
             tagged

@@ -32,8 +32,8 @@ use spr_indexer_api::{Context, PaginationToken, TransactionEvents};
 use spr_transaction::ShieldedTransaction;
 use tokio::sync::Mutex;
 use zolana_ring_client::{
-    history::HistoryPosition, AuditError, ConfirmedRingOrigins, RingOrigin,
-    ORIGIN_TRANSACTION_CONFIG,
+    history::HistoryPosition, AuditError, ConfirmedEventKind, ConfirmedRingOrigins, RingOrigin,
+    FINALIZED_ORIGIN_TRANSACTION_CONFIG,
 };
 
 use crate::upstream::RingFrame;
@@ -57,7 +57,7 @@ struct RingHistory {
 #[derive(Clone, Copy)]
 pub(crate) enum HistorySelection {
     Ring,
-    Tag([u8; 32]),
+    AuditorTag([u8; 32]),
 }
 
 pub(crate) struct FinalizedPage {
@@ -162,8 +162,7 @@ impl FinalizedHistory {
         // 2. Every returned signature binds its canonical origins to its indexed events.
         let mut data = Vec::with_capacity(window.entries.len());
         for entry in window.entries {
-            let mut events = request.events(entry, source).await?;
-            events.retain(|transaction| request.selection.includes(transaction));
+            let events = request.events(entry, source).await?;
             data.push(TransactionEvents {
                 slot: entry.slot,
                 signature: entry.signature,
@@ -252,7 +251,7 @@ impl FinalizedPage {
         entry: SignatureEntry,
         source: &S,
     ) -> Result<Vec<ShieldedTransaction>, ClientError> {
-        bound_events(self.ring, entry, source).await
+        bound_events(self.ring, entry, self.selection, source).await
     }
 }
 
@@ -260,6 +259,7 @@ impl FinalizedPage {
 async fn bound_events<S: FinalizedSource>(
     ring: Address,
     entry: SignatureEntry,
+    selection: HistorySelection,
     source: &S,
 ) -> Result<Vec<ShieldedTransaction>, ClientError> {
     if !entry.succeeded {
@@ -286,18 +286,20 @@ async fn bound_events<S: FinalizedSource>(
         canonical,
         indexed: indexed.transactions,
     }
-    .read()
+    .read(selection)
 }
 
 impl HistorySelection {
-    fn includes(self, transaction: &ShieldedTransaction) -> bool {
+    fn includes(self, transaction: &ShieldedTransaction, kind: ConfirmedEventKind) -> bool {
         match self {
             Self::Ring => true,
-            Self::Tag(tag) => {
-                transaction
-                    .messages
-                    .iter()
-                    .any(|message| message.view_tag == tag)
+            Self::AuditorTag(tag) => {
+                // Measured auditor disclosure is in the certificate, outside SPP messages.
+                kind == ConfirmedEventKind::MeasuredDeposit
+                    || transaction
+                        .messages
+                        .iter()
+                        .any(|message| message.view_tag == tag)
                     || transaction
                         .output_slots
                         .iter()
@@ -646,7 +648,10 @@ struct BoundEvents {
 }
 
 impl BoundEvents {
-    fn read(mut self) -> Result<Vec<ShieldedTransaction>, ClientError> {
+    fn read(
+        mut self,
+        selection: HistorySelection,
+    ) -> Result<Vec<ShieldedTransaction>, ClientError> {
         let mut events = BTreeMap::new();
         let mut seen = HashSet::new();
         for indexed in self.indexed {
@@ -668,7 +673,9 @@ impl BoundEvents {
                     origin
                         .bind_transaction(&mut transaction, self.ring)
                         .map_err(history_error)?;
-                    events.insert(indexed.event_index, transaction);
+                    if selection.includes(&transaction, origin.event.kind()) {
+                        events.insert(indexed.event_index, transaction);
+                    }
                 }
                 None if transaction.ring_program_id == Some(self.ring) => {
                     return Err(invalid_history())
@@ -710,7 +717,7 @@ impl FinalizedUpstreams<'_> {
             slot: frame.slot,
             succeeded: true,
         };
-        bound_events(frame.ring, entry, self).await
+        bound_events(frame.ring, entry, HistorySelection::Ring, self).await
     }
 }
 
@@ -760,12 +767,10 @@ impl FinalizedSource for FinalizedUpstreams<'_> {
     }
 
     async fn origins(&self, read: OriginRead) -> Result<CanonicalOrigins, AuditError> {
-        let mut config = ORIGIN_TRANSACTION_CONFIG;
-        config.commitment = Some(CommitmentConfig::finalized());
         let transaction = self
             .rpc
             .client()
-            .get_transaction_with_config(&read.signature, config)
+            .get_transaction_with_config(&read.signature, FINALIZED_ORIGIN_TRANSACTION_CONFIG)
             .await
             .map_err(|error| AuditError::Unavailable {
                 signature: read.signature,
@@ -777,7 +782,7 @@ impl FinalizedSource for FinalizedUpstreams<'_> {
             transaction,
             ring: read.ring,
         }
-        .read()?;
+        .read_finalized()?;
         Ok(CanonicalOrigins { slot, origins })
     }
 
@@ -1361,11 +1366,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unauthenticated_proofless_rows_do_not_enter_auditor_history() {
+        let source = Source::new(&[entry(1)]);
+        source
+            .indexed
+            .lock()
+            .unwrap()
+            .get_mut(&entry(1).signature)
+            .unwrap()[0]
+            .transaction
+            .proofless = true;
+        let mut page = request(HistoryPosition::default());
+        page.selection = HistorySelection::AuditorTag([9; 32]);
+        assert!(FinalizedHistory::default()
+            .read(page, &source)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn tag_pages_bound_work_by_examined_signatures() {
         let history = FinalizedHistory::default();
         let source = Source::new(&[entry(1), entry(2), entry(3)]);
         let mut page = request(HistoryPosition::default());
-        page.selection = HistorySelection::Tag([9; 32]);
+        page.selection = HistorySelection::AuditorTag([9; 32]);
         let page = history.read(page, &source).await.unwrap();
         assert_eq!(page.data.len(), 1);
         assert!(page.data[0].events.is_empty());

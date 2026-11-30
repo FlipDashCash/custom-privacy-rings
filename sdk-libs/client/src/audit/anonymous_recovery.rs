@@ -179,6 +179,7 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
         &self,
         indexer: &I,
         wallet: &AnonymousWallet,
+        verify_origin: impl AsyncFn(&mut ShieldedTransaction) -> Result<(), AuditError>,
     ) -> Result<AnonymousScan, AnonymousError> {
         let full_scan = self.full_ring;
         let mut scan = self.scan(indexer, wallet.history())?;
@@ -286,10 +287,13 @@ impl<'a, K: ShieldedKeys + RingKeys + ?Sized> AnonymousSync<'a, K> {
                 scan.recovery_spends(&mut session).await?;
             } else if let Some(mut task) = session.tasks.pop_front() {
                 let done = scan
-                    .recovery_discovery(DiscoveryStep {
-                        task: &mut task,
-                        session: &mut session,
-                    })
+                    .recovery_discovery(
+                        DiscoveryStep {
+                            task: &mut task,
+                            session: &mut session,
+                        },
+                        &verify_origin,
+                    )
                     .await?;
                 if !done {
                     session.tasks.push_front(task);
@@ -444,6 +448,7 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
     async fn recovery_discovery(
         &mut self,
         step: DiscoveryStep<'_>,
+        verify_origin: &impl AsyncFn(&mut ShieldedTransaction) -> Result<(), AuditError>,
     ) -> Result<bool, AnonymousError> {
         let DiscoveryStep { task, session } = step;
         match task {
@@ -463,7 +468,7 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
                 }) {
                     return Err(AnonymousError::InvalidHistoryPage);
                 }
-                let rows: Vec<_> = page.data.into_iter().flat_map(|item| item.events).collect();
+                let mut rows: Vec<_> = page.data.into_iter().flat_map(|item| item.events).collect();
                 if rows
                     .iter()
                     .any(|row| row.ring_program_id.is_some_and(|id| id != *ring))
@@ -475,7 +480,7 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
                     keys: self.sync.keys,
                     assets: self.sync.assets,
                 };
-                for row in &rows {
+                for row in &mut rows {
                     if entries
                         .iter()
                         .any(|entry| *entry >= self.history.entries().len())
@@ -484,7 +489,14 @@ impl<'s, 'a, 'r, I: AsyncRpc + ?Sized, K: ShieldedKeys + RingKeys + ?Sized> Scan
                     }
                     for &entry in entries.iter() {
                         let key = self.history.entries()[entry].viewing_pubkey();
-                        for opened in codec.opened(row, &[key])? {
+                        let mut openings = codec.opened(row, &[key])?;
+                        openings.extend(codec.opened_measured(row, &[key])?);
+                        if row.proofless && !openings.is_empty() {
+                            verify_origin(row)
+                                .await
+                                .map_err(|error| AnonymousError::WalletOrigin(Box::new(error)))?;
+                        }
+                        for opened in openings {
                             self.open_recipient(row, opened)?;
                         }
                         self.list_sent(entry, row).await?;

@@ -45,8 +45,8 @@ use spr_transaction::{
 use zolana_ring_client::{
     auditor_view_tag, note_state, verify_ring_owned, AnonymousError, AnonymousScan,
     AnonymousStream, AnonymousSync, AnonymousWallet, AuditError, AuditStreamSeal, NoteState,
-    PendingClaim, RingConfidentialScan, RingNoteCodec, SenderAuditFrame, SenderAuditFrames,
-    SentCheck, ViewingHistory, TAG_WINDOW,
+    PendingClaim, RingConfidentialScan, RingNoteCodec, RingWalletSources, SenderAuditFrame,
+    SenderAuditFrames, SentCheck, ViewingHistory, TAG_WINDOW,
 };
 use zolana_ring_keys::encode_ring_body_output;
 use zolana_ring_keys::AuditEvidence;
@@ -2776,4 +2776,441 @@ async fn recovery_diagnostics_keep_a_bounded_sample_across_restarts() {
         zolana_ring_client::RecoveryStatus::Complete
     );
     assert!(count >= 80);
+}
+#[path = "common/measured.rs"]
+mod measured;
+
+struct MeasuredOrigin<'a>(&'a measured::Fixture);
+
+impl zolana_ring_client::FinalizedTransactionOrigin for MeasuredOrigin<'_> {}
+
+impl zolana_ring_client::TransactionOrigin for MeasuredOrigin<'_> {
+    async fn origin(
+        &self,
+        signature: Signature,
+        event_index: u16,
+        ring: Address,
+    ) -> Result<zolana_ring_client::RingOrigin, AuditError> {
+        let mut rows = zolana_ring_client::ConfirmedRingOrigins {
+            signature,
+            ring,
+            transaction: serde_json::from_value(self.0.canonical.clone()).unwrap(),
+        }
+        .read_finalized()?;
+        rows.remove(&event_index)
+            .ok_or(AuditError::InvalidEventIndex(event_index))
+    }
+}
+
+#[tokio::test]
+async fn historical_v5_measured_deposit_recovers_from_finalized_origin() {
+    let owner = keypair(47);
+    let keys = RotatingRingKeys::new(&owner).unwrap();
+    let address = keys.address().unwrap();
+    let auditor = spr_keypair::X25519Keypair::from_bytes(&[0x33; 32]);
+    let amount = (1 << 53) + 3;
+    let mut fixture = measured::deposit(RING, &address, auditor.pubkey(), USDC.asset, amount, 19);
+    let caller = &mut fixture.canonical["transaction"]["message"]["instructions"][0]["data"];
+    let mut wire = bs58::decode(caller.as_str().unwrap()).into_vec().unwrap();
+    assert_eq!(
+        wire[1],
+        custom_ring_interface::actual_output::ACTUAL_OUTPUT_FORMAT
+    );
+    wire[1] = 5;
+    *caller = serde_json::json!(bs58::encode(wire).into_string());
+    let origins = zolana_ring_client::ConfirmedRingOrigins {
+        signature: fixture.row.tx_signature,
+        ring: RING,
+        transaction: serde_json::from_value(fixture.canonical.clone()).unwrap(),
+    }
+    .read_finalized()
+    .unwrap();
+    assert_eq!(
+        origins[&0].event.kind(),
+        zolana_ring_client::ConfirmedEventKind::MeasuredDeposit
+    );
+    let indexer = Indexer::default();
+    indexer.publish(fixture.row.clone());
+    let history = ViewingHistory::new(address.viewing_pubkey, 0).with_ring(RING, None);
+    let mut wallet = AnonymousWallet::new(history);
+    let source = MeasuredOrigin(&fixture);
+    let sources = RingWalletSources {
+        indexer: &indexer,
+        origin: &source,
+    };
+    let scan = AnonymousSync::new(&keys, &assets())
+        .fetch_wallet_with_sources(&sources, &wallet)
+        .await
+        .unwrap();
+    assert_eq!(scan.utxos.len(), 1);
+    wallet.absorb(scan).unwrap();
+    assert_eq!(wallet.notes()[0].utxo.amount, amount);
+}
+
+#[tokio::test]
+async fn measured_deposit_requires_finalized_origin_and_reconciles_the_native_nullifier() {
+    let owner = keypair(47);
+    let keys = RotatingRingKeys::new(&owner).unwrap();
+    let address = keys.address().unwrap();
+    let auditor = spr_keypair::X25519Keypair::from_bytes(&[0x33; 32]);
+    let assets = assets();
+    let amount = (1 << 53) + 3;
+    let fixture = measured::deposit(RING, &address, auditor.pubkey(), USDC.asset, amount, 19);
+    let origin = MeasuredOrigin(&fixture);
+    let indexer = Indexer::default();
+    indexer.publish(fixture.row.clone());
+    let history = ViewingHistory::new(address.viewing_pubkey, 0).with_ring(RING, None);
+    let mut wallet = AnonymousWallet::new(history);
+
+    let denied = AnonymousSync::new(&keys, &assets)
+        .fetch_wallet(&indexer, &wallet)
+        .await;
+    assert!(matches!(
+        denied,
+        Err(AnonymousError::WalletOrigin(error))
+            if matches!(*error, AuditError::Unavailable { .. })
+    ));
+    assert!(wallet.notes().is_empty());
+
+    let sources = RingWalletSources {
+        indexer: &indexer,
+        origin: &origin,
+    };
+    let scan = AnonymousSync::new(&keys, &assets)
+        .fetch_wallet_with_sources(&sources, &wallet)
+        .await
+        .unwrap();
+    assert_eq!(scan.utxos[0].stream, AnonymousStream::FullScan);
+    wallet.absorb(scan).unwrap();
+    let [note] = wallet.notes() else {
+        panic!("one settled note expected");
+    };
+    assert_eq!(note.utxo.amount, amount);
+    assert_eq!(note.slot_index, 0);
+    assert_eq!(note.nullifier_pubkey, address.nullifier_pubkey);
+    assert_eq!(
+        note.ring_data_hash,
+        Some(custom_ring_interface::actual_output::MEASURED_NOTE_RING_DATA_HASH)
+    );
+    assert_eq!(
+        note.nullifier,
+        owner
+            .nullifier_key
+            .nullifier(&note.utxo_hash, &note.utxo.blinding)
+            .unwrap()
+    );
+    assert_eq!(wallet.balances()[&USDC.asset].spendable, amount);
+    let spent = note.nullifier;
+    let row = ShieldedTransaction {
+        slot: 20,
+        tx_signature: Signature::from([24; 64]),
+        proofless: false,
+        output_slots: Vec::new(),
+        nullifiers: vec![spent],
+        ..fixture.row.clone()
+    };
+    indexer.publish(row);
+    let mut wallet = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    let scan = AnonymousSync::new(&keys, &assets)
+        .fetch_wallet_with_sources(&sources, &wallet)
+        .await
+        .unwrap();
+    wallet.absorb(scan).unwrap();
+    let wallet = AnonymousWallet::from_json(&wallet.to_json()).unwrap();
+    assert_eq!(wallet.note_state(&wallet.notes()[0]), NoteState::Spent);
+    assert_eq!(wallet.balances()[&USDC.asset].spendable, 0);
+    assert_eq!(
+        wallet.notes()[0].ring_data_hash,
+        Some(custom_ring_interface::actual_output::MEASURED_NOTE_RING_DATA_HASH)
+    );
+}
+
+#[tokio::test]
+async fn a_request_tag_discovers_and_atomically_keeps_the_measured_note() {
+    let owner = keypair(48);
+    let keys = RotatingRingKeys::new(&owner).unwrap();
+    let address = keys.address().unwrap();
+    let request_tag = owner.get_recipient_request_view_tag(0).unwrap();
+    let auditor = spr_keypair::X25519Keypair::from_bytes(&[0x33; 32]);
+    let indexer = Indexer::default();
+    let fixture = measured::deposit_with_tag(
+        RING,
+        &address,
+        auditor.pubkey(),
+        USDC.asset,
+        123,
+        19,
+        request_tag,
+    );
+    let mut wallet = AnonymousWallet::new(ViewingHistory::new(address.viewing_pubkey, 0));
+    let assets = assets();
+    let scan = RingConfidentialScan::new(&keys, &assets);
+    let sources = RingWalletSources {
+        indexer: &indexer,
+        origin: &MeasuredOrigin(&fixture),
+    };
+
+    let mut row = fixture.row.clone();
+    row.event_index = None;
+    indexer.publish(row.clone());
+    let before = wallet.to_json();
+    assert!(matches!(
+        scan.sync(&sources, &wallet, &[]).await,
+        Err(AnonymousError::WalletOrigin(error)) if matches!(*error, AuditError::MissingEventIndex)
+    ));
+    assert_eq!(wallet.to_json(), before);
+
+    let indexer = Indexer::default();
+    let mut unnamed = fixture.row.clone();
+    unnamed.ring_program_id = None;
+    indexer.publish(unnamed);
+    let sources = RingWalletSources {
+        indexer: &indexer,
+        ..sources
+    };
+    assert!(matches!(
+        scan.sync(&sources, &wallet, &[]).await,
+        Err(AnonymousError::WalletOrigin(error)) if matches!(*error, AuditError::ConfirmedEventMismatch)
+    ));
+    assert_eq!(wallet.to_json(), before);
+
+    let indexer = Indexer::default();
+    indexer.publish(fixture.row.clone());
+    let sources = RingWalletSources {
+        indexer: &indexer,
+        ..sources
+    };
+    // A lightweight supplied event with no ordinal cannot shadow the full by-tags event.
+    let commit = scan.sync(&sources, &wallet, &[row]).await.unwrap();
+    wallet.absorb(commit).unwrap();
+    let [note] = wallet.notes() else {
+        panic!("one settled note expected");
+    };
+    assert_eq!(note.utxo.amount, 123);
+    assert_eq!(wallet.balances()[&USDC.asset].spendable, 123);
+    assert_eq!(wallet.history().entries()[0].request_count(), 1);
+}
+
+#[tokio::test]
+async fn measured_audit_binds_finality_event_and_actual_leaf_before_opening() {
+    use zolana_ring_client::{
+        open_measured_deposit_for_auditor, ConfirmedEventKind, ConfirmedRingOrigins,
+    };
+
+    let owner = keypair(49);
+    let address = owner.shielded_address().unwrap();
+    let auditor = spr_keypair::X25519Keypair::from_bytes(&[0x33; 32]);
+    let fixture = measured::deposit(
+        RING,
+        &address,
+        auditor.pubkey(),
+        USDC.asset,
+        (1 << 53) + 3,
+        19,
+    );
+    let transaction = || ConfirmedRingOrigins {
+        signature: fixture.row.tx_signature,
+        ring: RING,
+        transaction: serde_json::from_value(fixture.canonical.clone()).unwrap(),
+    };
+    let confirmed = transaction().read().unwrap();
+    assert!(open_measured_deposit_for_auditor(&fixture.row, &confirmed[&0], &auditor).is_err());
+    let finalized = transaction().read_finalized().unwrap();
+    let origin = &finalized[&0];
+    assert_eq!(origin.event.kind(), ConfirmedEventKind::MeasuredDeposit);
+    let mut audited = open_measured_deposit_for_auditor(&fixture.row, origin, &auditor).unwrap();
+    assert!(audited.nullifiers.is_empty());
+    assert_eq!(audited.real_inputs, 0);
+    assert_eq!(audited.outputs.len(), 1);
+    assert_eq!(audited.outputs[0].slot_index, 0);
+    assert_eq!(
+        audited.outputs[0].opening.utxo().unwrap().amount,
+        (1 << 53) + 3
+    );
+    assert_eq!(
+        audited.unresolved_owners(),
+        [address.signing_pubkey.confidential_view_tag().unwrap()]
+    );
+    audited
+        .resolve_owners(RING, |_| Some(address.nullifier_pubkey))
+        .unwrap();
+    assert!(audited.payload_errors.is_empty());
+    assert_eq!(
+        audited.outputs[0]
+            .opening
+            .utxo()
+            .unwrap()
+            .owner
+            .nullifier_pk(),
+        Some(address.nullifier_pubkey)
+    );
+    let unrelated = spr_keypair::X25519Keypair::from_bytes(&[0x44; 32]);
+    assert!(open_measured_deposit_for_auditor(&fixture.row, origin, &unrelated).is_err());
+    for mutate in [
+        |row: &mut ShieldedTransaction| row.proofless = false,
+        |row: &mut ShieldedTransaction| row.slot += 1,
+        |row: &mut ShieldedTransaction| row.event_index = Some(1),
+        |row: &mut ShieldedTransaction| row.tx_signature = Signature::default(),
+        |row: &mut ShieldedTransaction| row.ring_config = Some(Address::default()),
+        |row: &mut ShieldedTransaction| row.output_slots[0].output_context.leaf_index += 1,
+        |row: &mut ShieldedTransaction| row.output_slots[0].output_context.tree_id += 1,
+        |row: &mut ShieldedTransaction| row.output_slots[0].output_context.hash[0] ^= 1,
+        |row: &mut ShieldedTransaction| row.output_slots[0].view_tag[31] ^= 1,
+        |row: &mut ShieldedTransaction| row.output_slots[0].payload[90] ^= 1,
+    ] {
+        let mut row = fixture.row.clone();
+        mutate(&mut row);
+        assert!(open_measured_deposit_for_auditor(&row, origin, &auditor).is_err());
+    }
+    let mut bad_caller = fixture.canonical.clone();
+    let encoded = &mut bad_caller["transaction"]["message"]["instructions"][0]["data"];
+    let mut bytes = bs58::decode(encoded.as_str().unwrap()).into_vec().unwrap();
+    bytes[1] ^= 1;
+    *encoded = bs58::encode(bytes).into_string().into();
+    assert!(ConfirmedRingOrigins {
+        transaction: serde_json::from_value(bad_caller).unwrap(),
+        ..transaction()
+    }
+    .read_finalized()
+    .is_err());
+}
+
+#[test]
+fn the_measured_reservation_keeps_its_ordinal_outside_ring_history() {
+    use spr_event::{encode_event_instruction, tag, EventKind, InputTreeSequence, TransactEvent};
+    use spr_interface::{
+        instruction::{
+            instruction_data::transact::NO_UTXO_ROOT, CircuitId, InputUtxo, TransactIxData,
+            TransactProof, TreeContext,
+        },
+        pda, N_PUBLIC_SLOTS,
+    };
+    use zolana_ring_client::{
+        open_measured_deposit_for_auditor, ConfirmedEventKind, ConfirmedRingOrigins,
+    };
+
+    let keys = keypair(48);
+    let owner = keys.shielded_address().unwrap();
+    let auditor = spr_keypair::X25519Keypair::from_bytes(&[0x33; 32]);
+    let mut fixture = measured::deposit(
+        RING,
+        &owner,
+        auditor.pubkey(),
+        spr_transaction::SOL_MINT,
+        17,
+        19,
+    );
+    // Historical V5 reservations retain their global SPP event ordinal.
+    let caller = &mut fixture.canonical["transaction"]["message"]["instructions"][0]["data"];
+    let mut wire = bs58::decode(caller.as_str().unwrap()).into_vec().unwrap();
+    wire[1] = 5;
+    *caller = serde_json::json!(bs58::encode(wire).into_string());
+    let reservation = TransactIxData {
+        expiry_unix_ts: u64::MAX,
+        private_tx_hash: [0; 32],
+        circuit: CircuitId::ConfidentialSigner(1, 2, N_PUBLIC_SLOTS as u8),
+        tx_viewing_pk: custom_ring_interface::tagged_x25519(&[0; 32]),
+        salt: [0; 16],
+        proof: TransactProof::zeroed(),
+        inputs: vec![InputUtxo {
+            nullifier_hash: [7; 32],
+            tree_index: 0,
+        }],
+        interface_transfers: Vec::new(),
+        data_hash: None,
+        ring_data_hash: None,
+        outputs: Vec::new(),
+        messages: Vec::new(),
+        tree_contexts: vec![TreeContext {
+            utxo_tree_root_index: NO_UTXO_ROOT,
+            nullifier_tree_root_index: 1,
+        }],
+    };
+    let mut reservation_data = vec![tag::TRANSACT];
+    reservation_data.extend(reservation.serialize().unwrap());
+    let tree = pda::tree(TREE).to_bytes();
+    let event = encode_event_instruction(
+        EventKind::Transact,
+        &TransactEvent {
+            input_trees: vec![InputTreeSequence {
+                tree,
+                first_input_queue_seq: 5,
+            }],
+            output_tree: tree,
+            first_output_leaf_index: 0,
+        },
+    );
+    let instructions = fixture.canonical["meta"]["innerInstructions"][0]["instructions"]
+        .as_array_mut()
+        .unwrap();
+    let mut insert = |at, data: Vec<u8>, height| {
+        instructions.insert(
+            at,
+            serde_json::json!({
+                "programIdIndex": 2,
+                "accounts": [],
+                "data": bs58::encode(data).into_string(),
+                "stackHeight": height,
+            }),
+        );
+    };
+    insert(0, reservation_data, 2);
+    insert(1, event, 3);
+    fixture.row.event_index = Some(1);
+
+    let origins = ConfirmedRingOrigins {
+        signature: fixture.row.tx_signature,
+        ring: RING,
+        transaction: serde_json::from_value(fixture.canonical).unwrap(),
+    }
+    .read_finalized()
+    .unwrap();
+    assert_eq!(origins.keys().copied().collect::<Vec<_>>(), [0, 1]);
+    assert!(!origins[&0].ring_invoked);
+    assert!(!origins[&0].requires_audit());
+    assert_eq!(
+        origins[&1].event.kind(),
+        ConfirmedEventKind::MeasuredDeposit
+    );
+    assert!(open_measured_deposit_for_auditor(&fixture.row, &origins[&1], &auditor).is_ok());
+}
+
+/// Byte-level parity only, the structural fixture carries no executable proofs.
+#[test]
+#[ignore = "requires an explicit output path for the TypeScript transport exchange"]
+fn export_measured_pr45_transport_vector() {
+    use custom_ring_interface::actual_output::ActualOutputIxData;
+
+    let owner = keypair(47);
+    let address = owner.shielded_address().unwrap();
+    let auditor = spr_keypair::X25519Keypair::from_bytes(&[0x33; 32]);
+    let mint = if std::env::var_os("RING_MEASURED_RUST_WIRE_SOL").is_some() {
+        spr_transaction::SOL_MINT
+    } else {
+        USDC.asset
+    };
+    let fixture = measured::deposit_with_tag(
+        RING,
+        &address,
+        auditor.pubkey(),
+        mint,
+        123,
+        19,
+        owner.get_recipient_request_view_tag(0).unwrap(),
+    );
+    let encoded = fixture.canonical["transaction"]["message"]["instructions"][0]["data"]
+        .as_str()
+        .unwrap();
+    let wrapper = bs58::decode(encoded).into_vec().unwrap();
+    let request = ActualOutputIxData::parse(&wrapper[1..]).unwrap();
+    let recovery = request.parse_certificate().unwrap().recovery_body();
+    let certificate = recovery.strip_prefix(b"CRADNOTE\x01").unwrap();
+    let vector = serde_json::json!({
+        "settlementHex": hex::encode(wrapper),
+        "certificateHex": hex::encode(certificate),
+        "viewTagHex": hex::encode(fixture.row.output_slots[0].view_tag),
+        "ownerUtxoHashHex": hex::encode(request.owner_utxo_hash),
+    });
+    let path = std::env::var_os("RING_MEASURED_RUST_WIRE_VECTOR").unwrap();
+    std::fs::write(path, serde_json::to_vec_pretty(&vector).unwrap()).unwrap();
 }
