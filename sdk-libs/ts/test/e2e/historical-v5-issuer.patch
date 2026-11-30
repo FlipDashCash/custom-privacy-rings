@@ -1,0 +1,59 @@
+diff --git a/sdk-libs/ts/test/e2e/ring-measured-output.live.test.ts b/sdk-libs/ts/test/e2e/ring-measured-output.live.test.ts
+index c3fbe997..31126f58 100644
+--- a/sdk-libs/ts/test/e2e/ring-measured-output.live.test.ts
++++ b/sdk-libs/ts/test/e2e/ring-measured-output.live.test.ts
+@@ -738,6 +738,25 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring
+         tokenProgram: SPL_TOKEN_2022_PROGRAM_ID,
+       },
+     ];
++    const historicalProfile = process.env.RING_V5_CAPTURE_PROFILE;
++    const historicalProfiles: Readonly<Record<string, readonly Asset[]>> = {
++      all: [sol, ...tokens.slice(0, 3)],
++      sol: [sol],
++      classic: tokens.slice(0, 1),
++      metadata: tokens.slice(1, 2),
++      "zero-fee": tokens.slice(2, 3),
++    };
++    const historicalAssets =
++      historicalProfile === undefined ? undefined : historicalProfiles[historicalProfile];
++    if (
++      historicalProfile !== undefined &&
++      (historicalAssets === undefined || historicalAssets.length === 0)
++    )
++      throw new Error(`unknown historical asset profile: ${historicalProfile}`);
++    if (historicalAssets !== undefined) {
++      const ringRpc = new RingRpc(loopback(fixture.ringRpcUrl), { allowInsecureHttp: true });
++      await enroll({ owner: rustOwner, ring: { client, ringProgramId, ringRpc } });
++    }
+     const actuals = new Map<Address, bigint>();
+     const successes = new Map<
+       Signature,
+@@ -746,7 +765,7 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring
+     const prepareRing = vi.spyOn(client, "proveRing");
+     const prepareRingSpp = vi.spyOn(client, "proveRingTransact");
+     const prepareReservation = vi.spyOn(client, "proveTransact");
+-    for (const asset of [sol, ...tokens]) {
++    for (const asset of historicalAssets ?? [sol, ...tokens]) {
+       const authority = await generateKeyPairSigner();
+       const tokenProgram = "tokenProgram" in asset ? asset.tokenProgram : undefined;
+       const tokenAccounts =
+@@ -791,7 +810,10 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring
+         ringProgramId,
+         feePayer: payer.address,
+         depositor: authority,
+-        recipient: await measuredRecipient(owner, ringProgramId),
++        recipient: await measuredRecipient(
++          historicalAssets === undefined ? owner : rustOwner,
++          ringProgramId,
++        ),
+         asset: asset.mint,
+         ...(tokenAccounts === undefined
+           ? {}
+@@ -1023,6 +1045,7 @@ describe.skipIf(process.env.RING_MEASURED_CONTEXT === undefined)("measured ring
+         replaySignature: replay.signature,
+       });
+     }
++    if (historicalAssets !== undefined) return;
+     prepareRing.mockRestore();
+     prepareRingSpp.mockRestore();
+     prepareReservation.mockRestore();

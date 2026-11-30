@@ -155,3 +155,96 @@ All end at zero. The exposed SOL balance is 2,432,198 lamports.
 The test reports finalized settlement and withdrawal signatures, exact amounts
 in atomic units, signed sizes, compute units and fees. Stop the fixture's
 remaining processes after the run.
+
+## Historical format-5 recovery
+
+The four qualified historical profiles are SOL, classic SPL, Token-2022 metadata
+and Token-2022 with zero effective transfer fee. Reproduce them with a pinned
+pre-format-6 issuer, a disposable ledger and the current Rust and TypeScript
+readers. Do not change an event's format byte or issue a new format-5 note from
+the current SDK.
+
+1. From the current SDK checkout, make an isolated historical worktree at
+   `1b11629b15c1a5fb088cfb0f6779ebb0dbacba5c`. Apply the tracked,
+   generic [issuer fixture patch](historical-v5-issuer.patch) to that worktree.
+   It selects the four supported profiles, directs their notes to the
+   independent Rust holder and confirms the holder's enrollment before
+   issuance. No private source overlay or application code is needed.
+
+   ```sh
+   CURRENT=$(pwd)
+   V5_CHECKOUT=/absolute/path/outside/the/source/tree/v5-issuer
+   git worktree add --detach "$V5_CHECKOUT" 1b11629b15c1a5fb088cfb0f6779ebb0dbacba5c
+   git -C "$V5_CHECKOUT" submodule update --init --recursive
+   git -C "$V5_CHECKOUT" apply "$CURRENT/sdk-libs/ts/test/e2e/historical-v5-issuer.patch"
+   ```
+
+2. Build the historical Ring program from that worktree with the pinned SBF
+   tools and locked dependencies. Its qualified SHA-256 was
+   `8ad186058a3235450c731022f2aa6a2addba842b528b2096e153138589258003`;
+   investigate any different binary before comparing results. Use this old
+   binary, stock SPP and the version-matched services on a fresh Localnet.
+   Follow the setup above, including the four test mints, canonical transaction
+   history, enrollment writer and funded disposable keys. Keep keys and runtime
+   context files outside both source trees.
+
+   ```sh
+   CARGO_TARGET_DIR=/absolute/path/to/v5-build cargo-build-sbf \
+     --manifest-path "$V5_CHECKOUT/programs/custom-ring/Cargo.toml" \
+     --tools-version v1.54 --sbf-out-dir /absolute/path/to/v5-artifacts \
+     -- --locked --features bpf-entrypoint
+   sha256sum /absolute/path/to/v5-artifacts/custom_ring.so
+   ```
+
+3. Set the historical checkout's `RING_MEASURED_CONTEXT` to the ordinary
+   issuer JSON described above. Run its single opt-in test with
+   `RING_V5_CAPTURE_PROFILE=all`. Record the four `settlement` metrics with
+   their finalized signatures, mint addresses and amounts. The expected amount
+   is 2,000,000 lamports for SOL and 2,000 atomic units for each token.
+
+   ```sh
+   (cd "$V5_CHECKOUT/sdk-libs/ts" && npm ci --ignore-scripts && \
+     RING_V5_CAPTURE_PROFILE=all \
+     RING_MEASURED_CONTEXT=/absolute/path/to/issuer-context.json \
+     npx vitest run test/e2e/ring-measured-output.live.test.ts \
+       -t 'settles genuine proofs')
+   ```
+
+4. Stop the original Photon, indexer, prover and Ring RPC providers. Leave the
+   validator and its finalized ledger running. Start fresh compatible Photon,
+   indexer and prover instances with new databases and replay the canonical
+   history as described above. Check the four issuance signatures with
+   finalized `getTransaction` reads. Set `maxSupportedTransactionVersion` to
+   `1`; the historical Ring instruction must contain format byte `5`.
+
+5. For each asset, create a TypeScript reader context with the ordinary
+   `Fixture` fields and add `settlementSignature`, `mint`, `amount` and
+   `tokenProgram`. Omit `mint` and `tokenProgram` for SOL; the default amount is
+   2,000,000. Use the actual classic or Token-2022 program ID for tokens. Point
+   `rpcUrl`, `indexerUrl` and `proverUrl` to the independent providers and
+   `rustOwnerFile` to the originally enrolled holder. Run the current
+   TypeScript test for all four contexts **before** spending any note. The test
+   verifies the finalized format byte and recovered commitment.
+
+   ```sh
+   (cd "$CURRENT/sdk-libs/ts" && \
+     RING_MEASURED_V5_TS_CONTEXT=/absolute/path/to/asset-ts-context.json \
+     npx vitest run test/e2e/ring-measured-output.live.test.ts \
+       -t 'historical format-5 measured recovery')
+   ```
+
+6. For each asset, create a Rust reader context with `genesisHash`,
+   `ringProgram`, `tree`, `rpcUrl`, `indexerUrl`, `proverUrl`, `ownerFile`,
+   `payerFile`, `settlementSignature`, `evidenceFile`, `mint`, `amount` and
+   `tokenProgram`. Use the same original holder and independent providers.
+   Omit the last three asset fields for the 2,000,000-lamport SOL default.
+   The Rust test verifies the finalized format byte, recovers the note and
+   fully withdraws it. Use one context per asset and retain each public
+   receipt. This is an opt-in Localnet test; ordinary suite runs skip it.
+
+   ```sh
+   RING_MEASURED_V5_CONTEXT=/absolute/path/to/asset-rust-context.json \
+     cargo +1.98.1 test --locked -p zolana-ring-client --all-features \
+       --test measured_issuance_live historical_v5_live_recover_and_exit \
+       -- --ignored --exact --nocapture
+   ```

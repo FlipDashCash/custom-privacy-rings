@@ -1326,6 +1326,9 @@ struct HistoricalV5Fixture {
     payer_file: PathBuf,
     settlement_signature: String,
     evidence_file: PathBuf,
+    mint: Option<String>,
+    amount: Option<u64>,
+    token_program: Option<String>,
 }
 
 /// Recover a genuinely finalized format-5 settlement issued by the pinned
@@ -1385,17 +1388,29 @@ fn historical_v5_live_recover_and_exit() -> Result<()> {
     eprintln!("historical format 5 wire confirmed");
     let wallet = test.scan()?;
     eprintln!("historical note scan completed");
-    let note = note_for(&wallet, SOL_MINT, 2_000_000)?;
+    let mint: Address = context
+        .mint
+        .as_deref()
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or(SOL_MINT);
+    let amount = context.amount.unwrap_or(2_000_000);
+    let token_program = match context.token_program.as_deref() {
+        Some(program) => Some(program.parse()?),
+        None if mint == SOL_MINT => None,
+        None => return Err("historical token fixture requires tokenProgram".into()),
+    };
+    let note = note_for(&wallet, mint, amount)?;
     check_measured_note(note, &test.owner)?;
     let commitment = hex::encode(note.utxo_hash);
     let exit = test.exit(
         Asset {
-            name: "SOL",
-            mint: SOL_MINT,
-            token_program: None,
+            name: "historical asset",
+            mint,
+            token_program,
         },
         note,
-        2_000_000,
+        amount,
     )?;
     let cold = test.scan()?;
     assert!(!funding_notes(&cold).any(|other| other.utxo_hash == note.utxo_hash));
@@ -1404,6 +1419,8 @@ fn historical_v5_live_recover_and_exit() -> Result<()> {
         "ringProgram": context.ring_program,
         "historicalSettlementSignature": context.settlement_signature,
         "historicalFormat": 5,
+        "mint": mint.to_string(),
+        "amount": amount.to_string(),
         "measuredCommitment": commitment,
         "withdrawal": exit,
     });

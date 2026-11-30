@@ -1397,9 +1397,14 @@ describe.skipIf(process.env.RING_MEASURED_V5_TS_CONTEXT === undefined)(
   "historical format-5 measured recovery",
   () => {
     it("recovers a finalized format-5 note from independent providers", async () => {
-      const fixture = await readJson<Fixture & { settlementSignature: string }>(
-        requiredEnv("RING_MEASURED_V5_TS_CONTEXT"),
-      );
+      const fixture = await readJson<
+        Fixture & {
+          settlementSignature: string;
+          mint?: string;
+          amount?: string;
+          tokenProgram?: string;
+        }
+      >(requiredEnv("RING_MEASURED_V5_TS_CONTEXT"));
       const client = await measuredClient(fixture, {
         rpcUrl: fixture.rpcUrl,
         indexerUrl: fixture.indexerUrl,
@@ -1408,11 +1413,30 @@ describe.skipIf(process.env.RING_MEASURED_V5_TS_CONTEXT === undefined)(
       const signature = fixture.settlementSignature as Signature;
       const transaction = await finalized(client, signature);
       expect(transaction.meta.err).toBeNull();
+      const { accountKeys, instructions } = transaction.transaction.message;
+      expect(
+        instructions.some(
+          (instruction) =>
+            accountKeys[instruction.programIdIndex] === address(fixture.ringProgram) &&
+            getBase58Encoder().encode(instruction.data)[1] === 5,
+        ),
+      ).toBe(true);
+      const mint = fixture.mint === undefined ? SOL_MINT : address(fixture.mint);
+      const amount = fixture.amount === undefined ? 2_000_000n : BigInt(fixture.amount);
+      if (mint !== SOL_MINT && fixture.tokenProgram === undefined)
+        throw new Error("historical token fixture requires tokenProgram");
+      const asset: Asset = {
+        name: "historical asset",
+        mint,
+        ...(fixture.tokenProgram === undefined
+          ? {}
+          : { tokenProgram: address(fixture.tokenProgram) }),
+      };
       const holder = await fixtureActor(client, fixture.rustOwnerFile);
       const recovered = await checkMeasuredHistory(client, holder, address(fixture.ringProgram), [
         {
-          asset: { name: "SOL", mint: SOL_MINT },
-          amount: 2_000_000n,
+          asset,
+          amount,
           zeroKey: false,
           signature,
           slot: transaction.slot,
@@ -1423,7 +1447,7 @@ describe.skipIf(process.env.RING_MEASURED_V5_TS_CONTEXT === undefined)(
       metric("historical format-5 TypeScript recovery", {
         signature,
         slot: String(transaction.slot),
-        amount: "2000000",
+        amount: String(amount),
         commitment: Buffer.from(note.commitment).toString("hex"),
       });
     });
