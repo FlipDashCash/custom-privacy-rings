@@ -186,7 +186,9 @@ the current SDK.
    binary, stock SPP and the version-matched services on a fresh Localnet.
    Follow the setup above, including the four test mints, canonical transaction
    history, enrollment writer and funded disposable keys. Keep keys and runtime
-   context files outside both source trees.
+   context files outside both source trees. Read the fresh runtime's actual
+   genesis hash, Ring program ID and tree into the issuer context after startup;
+   a newly deployed test Ring need not reuse a previous lane's program ID.
 
    ```sh
    CARGO_TARGET_DIR=/absolute/path/to/v5-build cargo-build-sbf \
@@ -204,6 +206,8 @@ the current SDK.
 
    ```sh
    (cd "$V5_CHECKOUT/sdk-libs/ts" && npm ci --ignore-scripts && \
+     RING_RPC_LOCALNET_KMS=127.0.0.1:PORT \
+     RING_AUTHORITY_SIGNER="$(jq -cer .policy /absolute/path/to/operator.json)" \
      RING_V5_CAPTURE_PROFILE=all \
      RING_MEASURED_CONTEXT=/absolute/path/to/issuer-context.json \
      npx vitest run test/e2e/ring-measured-output.live.test.ts \
