@@ -3,7 +3,7 @@
 //! amount. The execution authority signs the complete transaction. The Ring signs for the
 //! native reservation and for its SPP deposit authority.
 use custom_ring_interface::{
-    actual_output::{ActualOutputIxData, MEASURED_NOTE_RING_DATA_HASH},
+    actual_output::{ActualOutputIntent, ActualOutputIxData, MEASURED_NOTE_RING_DATA_HASH},
     storage::StorageRegistry,
     CustomRingError, NamedRoots, PublicLeg, PublicSlots, RailAuthorization, RingPolicy, RootRead,
     SignerSet, ANONYMOUS_PARTIES, MEMBER_REGISTRY_EMPTY_ROOT, VIEWING_PUBKEY_TAG,
@@ -89,28 +89,6 @@ pub fn process_actual_output_ix(
     {
         return Err(invalid.into());
     }
-    // SPP's ring_deposit prefix is followed by exactly one settlement group.
-    let (mint, asset_field, leg) = match (request.asset, spp.get(4..)) {
-        (DepositAssetKind::Sol, Some([_, _])) => (
-            None,
-            SOL_ASSET_FIELD,
-            InterfaceTransfer::SolDeposit {
-                amount: DESCRIPTOR_AMOUNT,
-            },
-        ),
-        (DepositAssetKind::Spl { spl_interface_bump }, Some([_, mint, _, _])) => {
-            let mint = mint.address().to_bytes();
-            (
-                Some(mint),
-                hash_bytes(&mint).map_err(CustomRingError::from)?,
-                InterfaceTransfer::SplDeposit {
-                    amount: DESCRIPTOR_AMOUNT,
-                    spl_interface_bump,
-                },
-            )
-        }
-        _ => return Err(invalid.into()),
-    };
     let ring_auth = RingAuth::derive(program_id)?.check_slot(spp, 2)?;
     let [tree, authority, _, spp_program, asset_accounts @ ..] = spp else {
         return Err(invalid.into());
@@ -120,6 +98,36 @@ pub fn process_actual_output_ix(
         TreeAccount::from_account_view_mut(tree, spp_program.address(), TREE_ACCOUNT_DISCRIMINATOR)
             .map_err(|_| invalid)?
             .tree_id_array();
+    // SPP's ring_deposit prefix is followed by exactly one settlement group. The intent
+    // uses the actual accounts supplied to SPP, including the SPL source and token program.
+    let (mint, asset_field, leg, source, token_program, asset_kind) =
+        match (request.asset, &*asset_accounts) {
+            (DepositAssetKind::Sol, [_, _]) => (
+                None,
+                SOL_ASSET_FIELD,
+                InterfaceTransfer::SolDeposit {
+                    amount: DESCRIPTOR_AMOUNT,
+                },
+                authority.address().to_bytes(),
+                [0; 32],
+                0,
+            ),
+            (DepositAssetKind::Spl { spl_interface_bump }, [token_program, mint, source, _]) => {
+                let mint = mint.address().to_bytes();
+                (
+                    Some(mint),
+                    hash_bytes(&mint).map_err(CustomRingError::from)?,
+                    InterfaceTransfer::SplDeposit {
+                        amount: DESCRIPTOR_AMOUNT,
+                        spl_interface_bump,
+                    },
+                    source.address().to_bytes(),
+                    token_program.address().to_bytes(),
+                    1,
+                )
+            }
+            _ => return Err(invalid.into()),
+        };
     let certificate = request.parse_certificate()?;
     let transfer = certificate.transact();
     let data = transfer.data();
@@ -161,16 +169,33 @@ pub fn process_actual_output_ix(
         &request.owner_utxo_hash,
         DESCRIPTOR_AMOUNT,
     )?;
+    let intent_hash = ActualOutputIntent {
+        ring_program_id: program_id.to_bytes(),
+        authority: authority.address().to_bytes(),
+        source,
+        asset_kind,
+        mint: mint.unwrap_or([0; 32]),
+        token_program,
+        output_tree: tree.address().to_bytes(),
+        reservation_payer: reservation[0].address().to_bytes(),
+        minimum_output: request.minimum_output,
+        keep_lamports: request.keep_lamports,
+        expiry_unix_ts: data.expiry_unix_ts,
+    }
+    .hash()?;
+    let outputs = [expected_change, expected];
+    let address_chain = [intent_hash];
+    let certified_private_tx_hash = PrivateTxHash {
+        input_hashes: &[],
+        output_hashes: &outputs,
+        address_nullifiers: Some(&address_chain),
+        blinding: &request.private_tx_blinding,
+    }
+    .hash()
+    .map_err(CustomRingError::from)?;
     if change.hash != &expected_change
         || output.hash != &expected
-        || data.private_tx_hash
-            != &PrivateTxHash::new(
-                &[],
-                &[expected_change, expected],
-                &request.private_tx_blinding,
-            )
-            .hash()
-            .map_err(CustomRingError::from)?
+        || data.private_tx_hash != &certified_private_tx_hash
     {
         return Err(invalid.into());
     }
